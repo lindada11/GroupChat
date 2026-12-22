@@ -1,0 +1,19 @@
+{
+  "name": "groupchat · Agent 工作台",
+  "short_name": "groupchat",
+  "description": "在手机上和本地 Agent 一起工作",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#ffffff",
+  "theme_color": "#f9f9f9",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

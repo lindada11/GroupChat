@@ -1,0 +1,19 @@
+include README.md LICENSE .gitignore
+include web/package.json web/package-lock.json web/index.html web/tsconfig.json web/vite.config.ts
+graft web/src
+graft web/public
+graft web/scripts
+graft server/static
+graft tests
+recursive-include scripts *.sh *.py
+prune config
+prune data
+prune logs
+prune .groupchat
+prune .venv
+prune web/node_modules
+prune web/dist
+prune docs/superpowers
+prune .superpowers
+exclude PLAN_v2.md ui_screenshot.png
+global-exclude __pycache__ *.py[cod] .DS_Store .env .env.* *.state.yaml

@@ -1,0 +1,33 @@
+[project]
+name = "groupchat"
+version = "0.2.0"
+description = "A local group chat for humans and CLI agents collaborating on projects."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "aiofiles>=24.1",
+    "websockets>=13",
+    "python-multipart>=0.0.9",
+    "PyYAML>=6.0",
+]
+
+[project.scripts]
+groupchat = "server.app:main"
+groupchat-server = "server.app:main"
+
+[dependency-groups]
+dev = ["httpx>=0.28,<1"]
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["server", "server.api", "server.agents"]
+
+[tool.setuptools.package-data]
+server = ["static/*", "static/assets/*"]

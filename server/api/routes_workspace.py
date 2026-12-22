@@ -1,0 +1,197 @@
+"""Local CLI discovery, workspace preferences and durable setup jobs."""
+from __future__ import annotations
+
+from fastapi import APIRouter, HTTPException, Request
+from pathlib import Path
+from pydantic import BaseModel, Field
+
+from ..harness_accounts import inspect_harness_accounts
+
+router = APIRouter(tags=["workspace"])
+
+
+def installation_snapshot(request: Request) -> dict:
+    registry = request.app.state.installations
+    return {"installations": registry.list_installations(), "scanning": bool(getattr(registry, "scanning", False))}
+
+
+@router.get("/agent-installations")
+async def installations(request: Request):
+    return installation_snapshot(request)
+
+
+async def refresh(request: Request):
+    settings = request.app.state.settings.to_dict()
+    registry = request.app.state.installations
+    registry.extra_dirs = [Path(p).expanduser() for p in settings["extra_cli_dirs"]]
+    registry.overrides = settings["cli_overrides"]
+    await registry.scan()
+    return installation_snapshot(request)
+
+
+@router.post("/agent-installations/rescan")
+async def rescan(request: Request):
+    return await refresh(request)
+
+
+@router.get("/harness-accounts")
+async def harness_accounts(request: Request):
+    """Read vendor-exposed auth/quota details without reading credential files."""
+    return {"accounts": await inspect_harness_accounts(request.app.state.installations)}
+
+
+class OverrideBody(BaseModel):
+    argv: list[str] = Field(default_factory=list)
+
+
+@router.put("/agent-installations/{backend}")
+async def installation_override(backend: str, body: OverrideBody, request: Request):
+    try:
+        request.app.state.settings.set_override(backend, body.argv)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return await refresh(request)
+
+
+@router.get("/settings")
+async def settings(request: Request):
+    return request.app.state.settings.to_dict()
+
+
+@router.put("/settings")
+async def update_settings(body: dict, request: Request):
+    try:
+        return request.app.state.settings.update(body)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+class SetupBody(BaseModel):
+    description: str = Field(min_length=1, max_length=12000)
+    project_dir: str | None = None
+    preparer_id: str | None = None
+    idempotency_key: str | None = Field(None, max_length=200)
+
+
+@router.post("/channel-setups")
+async def create_setup(body: SetupBody, request: Request):
+    try:
+        return await request.app.state.setups.create(**body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/channel-setups")
+async def list_setups(request: Request):
+    return {"jobs": request.app.state.setups.list_jobs()}
+
+
+@router.get("/channel-setups/{job_id}")
+async def get_setup(job_id: str, request: Request):
+    job = request.app.state.setups.get(job_id)
+    if job is None:
+        raise HTTPException(404, "unknown setup job")
+    return job
+
+
+@router.post("/channel-setups/{job_id}/{action}")
+async def setup_action(job_id: str, action: str, request: Request):
+    if action not in ("retry", "cancel"):
+        raise HTTPException(404, "unknown action")
+    try:
+        return await getattr(request.app.state.setups, action)(job_id)
+    except KeyError as exc:
+        raise HTTPException(404, "unknown setup job") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.get("/backend-models/{backend}")
+async def backend_models(backend: str, request: Request):
+    """Models a member on this backend can pick: the CLI's own plus the project catalog."""
+    from ..agents.models import list_cli_models
+    from ..settings import BACKENDS
+
+    if backend not in BACKENDS:
+        raise HTTPException(404, "unsupported backend")
+    cli, error = await list_cli_models(backend, request.app.state.installations.get(backend))
+    catalog = [m.to_dict() for m in request.app.state.config.models_for(backend)]
+    return {"backend": backend, "cli": cli, "catalog": catalog, "error": error}
+
+
+class IdentityDraftBody(BaseModel):
+    description: str = Field(min_length=1, max_length=12000)
+    members: list[str | dict] = Field(default_factory=list)
+    project_dir: str | None = None
+    preparer_id: str | None = None
+
+
+class IdentityChatBody(BaseModel):
+    message: str = Field(min_length=1, max_length=12000)
+    members: list[str | dict] = Field(default_factory=list)
+    project_dir: str | None = None
+    preparer_id: str | None = None
+    history: list[dict] = Field(default_factory=list)
+    draft: dict = Field(default_factory=dict)
+
+
+@router.post("/identity-drafts")
+async def create_identity_draft(body: IdentityDraftBody, request: Request):
+    """Draft member identities from a one-sentence goal; nothing is persisted."""
+    try:
+        return await request.app.state.identity_drafts.draft(
+            body.description, body.members, project_dir=body.project_dir, preparer_id=body.preparer_id
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        # The preparer failed or asked for interaction; the user can fill in manually.
+        raise HTTPException(502, str(exc)) from exc
+
+
+@router.post("/identity-drafts/chat")
+async def chat_identity_draft(body: IdentityChatBody, request: Request):
+    """Continue the editable, project-aware channel-preparation conversation."""
+    try:
+        return await request.app.state.identity_drafts.chat(
+            body.message,
+            body.members,
+            project_dir=body.project_dir,
+            preparer_id=body.preparer_id,
+            history=body.history,
+            draft=body.draft,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+class InputBody(BaseModel):
+    request_id: str | int
+    result: dict
+    turn_id: str | None = None
+
+
+@router.post("/channels/{channel_id}/members/{name}/input")
+async def respond_input(channel_id: str, name: str, body: InputBody, request: Request):
+    registry = request.app.state.registry
+    bridge = registry._bridges.get(channel_id)
+    if bridge is None or bridge.roster.member(name) is None:
+        raise HTTPException(404, "unknown running member")
+    try:
+        await bridge.respond_to_input(name, body.request_id, body.result, turn_id=body.turn_id)
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True}
+
+
+@router.post("/channels/{channel_id}/members/{name}/cancel")
+async def cancel_turn(channel_id: str, name: str, request: Request):
+    bridge = request.app.state.registry._bridges.get(channel_id)
+    if bridge is None or bridge.roster.member(name) is None:
+        raise HTTPException(404, "unknown running member")
+    cancelled = await bridge.cancel_member_turn(name)
+    return {"ok": True, "cancelled": cancelled}

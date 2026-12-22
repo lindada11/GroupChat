@@ -1,0 +1,35 @@
+# User configuration, credentials and runtime data
+/config/
+/data/
+/logs/
+.groupchat/
+.env
+.env.*
+!.env.example
+*.local.yaml
+*.local.json
+
+# Python development and distribution output
+.venv/
+.release-test/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+build/
+/dist/
+
+# Frontend dependencies and previous build location. server/static is the
+# production bundle shipped with the Python distribution.
+node_modules/
+/web/dist/
+
+# Local planning and screenshots
+.superpowers/
+.pi/
+/docs/superpowers/
+/PLAN_v2.md
+/ui_screenshot.png
+.DS_Store
