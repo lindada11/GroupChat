@@ -208,6 +208,56 @@ class IdentityDraftTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["draft"]["notice"], "所有改动先补测试，再更新实施计划。")
         self.assertEqual(result["draft"]["files"][0]["path"], "implementation-plan.md")
 
+    async def test_three_member_draft_assigns_one_coordinator_with_an_opt_out(self):
+        members = [{"name": name, "backend": "kimi"} for name in ("developer", "architect", "reviewer")]
+
+        async def run(installation, prompt, cwd):
+            self.calls.append(prompt)
+            yield {"type": "text", "text": json.dumps({
+                "members": [{"name": member["name"], "role": "工程师"} for member in members],
+                "coordinator_name": "architect",
+            })}
+
+        service = self.service(run)
+        result = await service.draft("组建项目团队", members)
+        self.assertEqual(result["draft"]["coordinator_name"], "architect")
+        self.assertEqual(len(result["draft"]["members"]), 3)
+        self.assertIn("统筹者负责", self.calls[-1])
+        result = await service.draft("组建项目团队", members, coordinator_enabled=False)
+        self.assertEqual(result["draft"]["coordinator_name"], "")
+        result = await service.draft("组建项目团队", members[:2])
+        self.assertEqual(result["draft"]["coordinator_name"], "")
+        result = await service.draft("组建项目团队", members, coordinator_name="reviewer")
+        self.assertEqual(result["draft"]["coordinator_name"], "reviewer")
+        with self.assertRaisesRegex(ValueError, "当前成员"):
+            await service.draft("组建项目团队", members, coordinator_name="missing")
+
+    async def test_chat_preserves_a_valid_coordinator_and_falls_back_when_omitted(self):
+        members = [{"name": name, "backend": "kimi"} for name in ("developer", "architect", "reviewer")]
+
+        async def run(installation, prompt, cwd):
+            yield {"type": "text", "text": json.dumps({"reply": "已生成", "coordinator_name": "unlisted"})}
+
+        service = self.service(run)
+        result = await service.chat("组建团队", members)
+        self.assertEqual(result["draft"]["coordinator_name"], "developer")
+        result = await service.chat("更新背景", members, draft={"members": members, "coordinator_name": "reviewer"})
+        self.assertEqual(result["draft"]["coordinator_name"], "reviewer")
+        result = await service.chat("关闭统筹者", members, draft=result["draft"], coordinator_enabled=False)
+        self.assertEqual(result["draft"]["coordinator_name"], "")
+
+    async def test_chat_generates_and_preserves_editable_group_file_folders(self):
+        async def run(installation, prompt, cwd):
+            yield {"type": "text", "text": json.dumps({
+                "reply": "已按实验场景规划目录",
+                "folders": ["experiments", "diagnostics"],
+                "files": [{"path": "reports/overview.md", "content": "# Overview"}],
+            }, ensure_ascii=False)}
+
+        service = self.service(run)
+        result = await service.chat("组建实验团队", ["codex"])
+        self.assertEqual(result["draft"]["folders"], ["experiments", "diagnostics", "reports"])
+
 
 if __name__ == "__main__":
     unittest.main()

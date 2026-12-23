@@ -11,6 +11,8 @@ export interface Channel {
   proactive_agents?: string[];
   proactive_interval_minutes?: number;
   agent_wakeup_enabled?: boolean;
+  coordinator_name?: string;
+  primary_agent_name?: string;
 }
 
 export interface Member {
@@ -102,6 +104,7 @@ export interface TaskRun {
   parent_turn_id: string;
   requester?: string;
   proactive?: boolean;
+  delivery?: string;
   wakeups?: { member: string; status: "dispatched" | "queued" }[];
   prompt: string;
   status: string;

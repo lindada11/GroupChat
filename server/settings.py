@@ -29,6 +29,13 @@ class WorkspaceSettings:
     def to_dict(self) -> dict:
         return json.loads(json.dumps(self._values))
 
+    @property
+    def workswarm_env(self) -> Path:
+        return self.home / "cli-tools" / "workswarm"
+
+    def cli_search_dirs(self) -> list[Path]:
+        return [Path(p).expanduser() for p in self._values["extra_cli_dirs"]] + [self.workswarm_env / "bin"]
+
     def update(self, values: dict) -> dict:
         allowed = {"default_preparer_id", "extra_cli_dirs", "projects_dir", "jiuwenswarm_gateway_url"}
         if set(values) - allowed:

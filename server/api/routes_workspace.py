@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Request
-from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
 from pydantic import BaseModel, Field
 
 from ..harness_accounts import inspect_harness_accounts
@@ -21,9 +22,10 @@ async def installations(request: Request):
 
 
 async def refresh(request: Request):
-    settings = request.app.state.settings.to_dict()
+    preferences = request.app.state.settings
+    settings = preferences.to_dict()
     registry = request.app.state.installations
-    registry.extra_dirs = [Path(p).expanduser() for p in settings["extra_cli_dirs"]]
+    registry.extra_dirs = preferences.cli_search_dirs()
     registry.overrides = settings["cli_overrides"]
     await registry.scan()
     return installation_snapshot(request)
@@ -53,6 +55,53 @@ async def installation_override(backend: str, body: OverrideBody, request: Reque
     return await refresh(request)
 
 
+def _check_installer_origin(request: Request) -> None:
+    """Installation is a local action initiated from the GroupChat workspace."""
+    origin = request.headers.get("origin")
+    if origin:
+        try:
+            parsed = urlsplit(origin)
+            same_host = parsed.netloc.lower() == request.headers.get("host", "").lower()
+        except ValueError:
+            same_host = False
+        if not same_host or parsed.scheme not in {"http", "https"}:
+            raise HTTPException(403, "请在 GroupChat 工作区中操作 Agent 安装")
+    if request.headers.get("sec-fetch-site") == "cross-site":
+        raise HTTPException(403, "请在 GroupChat 工作区中操作 Agent 安装")
+
+
+class InstallAgentBody(BaseModel):
+    confirm: Literal[True]
+
+
+@router.get("/agent-installers")
+async def agent_installers(request: Request):
+    _check_installer_origin(request)
+    return request.app.state.agent_installers.snapshot()
+
+
+@router.post("/agent-installers/{backend}/install")
+async def install_agent(backend: str, body: InstallAgentBody, request: Request):
+    _check_installer_origin(request)
+    try:
+        return await request.app.state.agent_installers.start(backend)
+    except KeyError as exc:
+        raise HTTPException(404, "unsupported agent backend") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/agent-installers/{backend}/cancel")
+async def cancel_agent_install(backend: str, body: InstallAgentBody, request: Request):
+    _check_installer_origin(request)
+    try:
+        return await request.app.state.agent_installers.cancel(backend)
+    except KeyError as exc:
+        raise HTTPException(404, "unknown installation job") from exc
+
+
 @router.get("/settings")
 async def settings(request: Request):
     return request.app.state.settings.to_dict()
@@ -71,6 +120,7 @@ class SetupBody(BaseModel):
     project_dir: str | None = None
     preparer_id: str | None = None
     idempotency_key: str | None = Field(None, max_length=200)
+    coordinator_enabled: bool = True
 
 
 @router.post("/channel-setups")
@@ -126,6 +176,8 @@ class IdentityDraftBody(BaseModel):
     members: list[str | dict] = Field(default_factory=list)
     project_dir: str | None = None
     preparer_id: str | None = None
+    coordinator_enabled: bool = True
+    coordinator_name: str = ""
 
 
 class IdentityChatBody(BaseModel):
@@ -135,6 +187,8 @@ class IdentityChatBody(BaseModel):
     preparer_id: str | None = None
     history: list[dict] = Field(default_factory=list)
     draft: dict = Field(default_factory=dict)
+    coordinator_enabled: bool = True
+    coordinator_name: str = ""
 
 
 @router.post("/identity-drafts")
@@ -142,7 +196,8 @@ async def create_identity_draft(body: IdentityDraftBody, request: Request):
     """Draft member identities from a one-sentence goal; nothing is persisted."""
     try:
         return await request.app.state.identity_drafts.draft(
-            body.description, body.members, project_dir=body.project_dir, preparer_id=body.preparer_id
+            body.description, body.members, project_dir=body.project_dir, preparer_id=body.preparer_id,
+            coordinator_enabled=body.coordinator_enabled, coordinator_name=body.coordinator_name,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -162,6 +217,8 @@ async def chat_identity_draft(body: IdentityChatBody, request: Request):
             preparer_id=body.preparer_id,
             history=body.history,
             draft=body.draft,
+            coordinator_enabled=body.coordinator_enabled,
+            coordinator_name=body.coordinator_name,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

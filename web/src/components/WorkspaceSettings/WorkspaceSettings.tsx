@@ -3,7 +3,7 @@ import { api, BACKENDS, errorText, installationDetail, installationLabel, INSTAL
 import { AgentIcon } from "../AgentIcon";
 interface Settings { default_preparer_id: string; extra_cli_dirs: string[]; projects_dir: string; jiuwenswarm_gateway_url: string; cli_overrides?: Record<string, string[]>; }
 
-export function WorkspaceSettings() {
+export function WorkspaceSettings({ onInstall }: { onInstall: () => void }) {
   const [installations, setInstallations] = useState<Installation[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [dirs, setDirs] = useState("");
@@ -40,7 +40,7 @@ export function WorkspaceSettings() {
   }, [busy]);
   const action = async (key: string, work: () => Promise<void>) => { setBusy(key); setError(""); setSaved(false); try { await work(); } catch (error) { setError(errorText(error)); if (key === "scan") setBusy(""); } finally { if (key !== "scan") setBusy(""); } };
   return <section className="settings-card workspace-runtime-settings">
-    <div className="settings-card-header"><div><h2>本地运行时</h2><p>已发现 {installations.filter(item => item.status === "available").length} 种 CLI，使用各自的登录配置。</p></div><button className="button button-quiet button-small" disabled={!!busy} onClick={() => void action("scan", async () => { const data = await api("/agent-installations/rescan", "POST"); setInstallations(data.installations || []); if (!data.scanning) { setBusy(""); await loadAccounts(); } })}>{busy === "scan" ? "检测中…" : "重新检测"}</button></div>
+    <div className="settings-card-header"><div><h2>本地运行时</h2><p>已发现 {installations.filter(item => item.status === "available").length} 种 CLI，使用各自的登录配置。</p></div><div className="inline-actions"><button className="button button-quiet button-small" disabled={!!busy} onClick={() => void action("scan", async () => { const data = await api("/agent-installations/rescan", "POST"); setInstallations(data.installations || []); if (!data.scanning) { setBusy(""); await loadAccounts(); } })}>{busy === "scan" ? "检测中…" : "重新检测"}</button><button className="button button-primary button-small" onClick={onInstall}>安装 Agent</button></div></div>
     {error && <div className="form-error" role="alert">{error}</div>}
     <div className="installation-list">{installations.filter(item => item.status === "available").map(item => <InstallationRow key={item.id} item={item} />)}{!installations.some(item => item.status === "available") && <p className="form-hint">{busy === "scan" ? "正在检测本地 CLI…" : "尚未发现可用 CLI。可添加搜索目录或手动指定执行参数。"}</p>}</div>
     {installations.some(item => item.status !== "available") && <details className="cli-overrides"><summary>其他运行时 · {installations.filter(item => item.status !== "available").length}</summary><div className="installation-list">{installations.filter(item => item.status !== "available").map(item => <InstallationRow key={item.id} item={item} />)}</div></details>}

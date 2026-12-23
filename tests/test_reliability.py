@@ -730,6 +730,199 @@ class FileTests(TemporaryWorkspace):
         self.assertIsNone(await self.store.file_path("review", uploaded.id))
 
 
+class CoordinationAndRoutingTests(TemporaryWorkspace):
+    async def test_unmentioned_message_routes_to_primary_agent_and_forces_reply(self):
+        from server.chat_service import post_channel_message
+        from server.config import MemberSpec
+        from server.team_bridge import StubDriver
+
+        calls: list[tuple[str, str]] = []
+
+        class SilentPrimaryDriver(StubDriver):
+            async def dispatch(self, name, text, requester, bridge):
+                calls.append((name, text))
+                yield {"type": "text", "text": "[NO_ACTION]"}
+
+        roster = ChannelRoster("team", "协作群", self.root, [
+            MemberSpec(name="you", kind="human", display_name="You"),
+            AgentSpec("alpha", "adapter", "Alpha").to_member_spec(),
+            AgentSpec("coord", "adapter", "Coord").to_member_spec(),
+        ], coordinator_name="coord")
+        bridge = TeamBridge(roster, self.store, self.hub, channel_id="team", project_dir=self.root)
+        bridge.driver = SilentPrimaryDriver()
+        self.addAsyncCleanup(bridge.shutdown)
+        await bridge.startup()
+
+        class FakeRegistry:
+            def roster(self, cid):
+                return roster if cid == "team" else None
+
+            async def get_or_create_bridge(self, cid):
+                return bridge
+
+        msg, recipients = await post_channel_message(FakeRegistry(), self.store, "team", author="you", text="现在进度如何？")
+        self.assertEqual(recipients, ["coord"])
+        self.assertEqual(msg.mentions, ["coord"])
+        while bridge._pending_tasks:
+            await asyncio.wait_for(asyncio.gather(*list(bridge._pending_tasks)), 2)
+        # Primary agent tried [NO_ACTION], retried once, and still posted a guaranteed fallback reply.
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], "coord")
+        self.assertIn("【主 Agent 回复】", calls[0][1])
+        history = await self.store.list_messages("team")
+        agent_replies = [m for m in history if m["author"] == "coord"]
+        self.assertEqual(len(agent_replies), 1)
+        self.assertTrue(agent_replies[0]["text"].strip())
+
+    async def test_recent_agent_within_3_intervals_reads_and_can_stay_silent_or_reply(self):
+        from server.chat_service import post_channel_message
+        from server.config import MemberSpec
+        from server.team_bridge import StubDriver
+
+        seen: list[tuple[str, str]] = []
+        mode = {"beta": "silent"}
+
+        class ContextAwareDriver(StubDriver):
+            async def dispatch(self, name, text, requester, bridge):
+                seen.append((name, text))
+                if "【近期对话跟进】" in text:
+                    if mode.get(name) == "silent":
+                        yield {"type": "text", "text": "[NO_ACTION]"}
+                    else:
+                        yield {"type": "text", "text": f"{name} 补充说明"}
+                    return
+                yield {"type": "text", "text": f"{name} 正式回答"}
+
+        roster = ChannelRoster("team", "协作群", self.root, [
+            MemberSpec(name="you", kind="human", display_name="You"),
+            AgentSpec("alpha", "adapter", "Alpha").to_member_spec(),
+            AgentSpec("beta", "adapter", "Beta").to_member_spec(),
+            AgentSpec("gamma", "adapter", "Gamma").to_member_spec(),
+        ], coordinator_name="alpha")
+        bridge = TeamBridge(roster, self.store, self.hub, channel_id="team", project_dir=self.root)
+        bridge.driver = ContextAwareDriver()
+        self.addAsyncCleanup(bridge.shutdown)
+        await bridge.startup()
+
+        class FakeRegistry:
+            def roster(self, cid):
+                return roster if cid == "team" else None
+
+            async def get_or_create_bridge(self, cid):
+                return bridge
+
+        # Seed: beta replied once, then 1 user message follows (interval 1 -> beta reads and stays silent).
+        await bridge._post_agent_message("beta", "我刚检查了日志")
+        await post_channel_message(FakeRegistry(), self.store, "team", author="you", text="@gamma 看看配置")
+        while bridge._pending_tasks:
+            await asyncio.wait_for(asyncio.gather(*list(bridge._pending_tasks)), 2)
+        beta_turns = bridge._turns.get("beta", [])
+        self.assertEqual(len(beta_turns), 1)
+        self.assertEqual(beta_turns[0].delivery, "context")
+        self.assertEqual(beta_turns[0].status, "skipped")
+        self.assertEqual(beta_turns[0].reply, "")
+
+        # Interval 3: after beta's reply we now have [user(@gamma), gamma reply], so next user msg is at interval 3 -> beta reads and chooses to reply!
+        mode["beta"] = "reply"
+        await post_channel_message(FakeRegistry(), self.store, "team", author="you", text="@alpha 总结一下")
+        while bridge._pending_tasks:
+            await asyncio.wait_for(asyncio.gather(*list(bridge._pending_tasks)), 2)
+        self.assertEqual(len(bridge._turns["beta"]), 2)
+        self.assertEqual(bridge._turns["beta"][1].status, "done")
+        self.assertEqual(bridge._turns["beta"][1].reply, "beta 补充说明")
+
+        # Now seed 3 messages after gamma's reply so gamma is > 3 intervals away.
+        await bridge._post_agent_message("alpha", "消息A")
+        await bridge._post_agent_message("alpha", "消息B")
+        await bridge._post_agent_message("alpha", "消息C")
+        gamma_count_before = len(bridge._turns.get("gamma", []))
+        await post_channel_message(FakeRegistry(), self.store, "team", author="you", text="@alpha 再确认一下")
+        while bridge._pending_tasks:
+            await asyncio.wait_for(asyncio.gather(*list(bridge._pending_tasks)), 2)
+        self.assertEqual(len(bridge._turns.get("gamma", [])), gamma_count_before)
+
+    async def test_coordinator_waits_for_queued_member_and_posts_final_summary(self):
+        from server.team_bridge import StubDriver
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class CoordQueuedDriver(StubDriver):
+            async def dispatch(self, name, text, requester, bridge):
+                if name == "worker" and requester == "you":
+                    started.set()
+                    await release.wait()
+                    yield {"type": "text", "text": "前序任务完成"}
+                    return
+                if name == "worker" and requester == "coord":
+                    yield {"type": "text", "text": "worker 子任务结论：已修复根因"}
+                    return
+                if name == "coord" and "以下是本次派活结果" in text:
+                    yield {"type": "text", "text": "最终汇总：worker 已修复根因，验证通过。"}
+                    return
+                yield {"type": "text", "text": "@worker 排查并修复根因"}
+
+        roster = ChannelRoster("team", "协作群", self.root, [
+            AgentSpec("coord", "adapter", "Coord", role="架构师").to_member_spec(),
+            AgentSpec("worker", "adapter", "Worker", role="工程师").to_member_spec(),
+            AgentSpec("reviewer", "adapter", "Reviewer", role="审查员").to_member_spec(),
+        ], coordinator_name="coord")
+        bridge = TeamBridge(roster, self.store, self.hub, channel_id="team", project_dir=self.root)
+        bridge.driver = CoordQueuedDriver()
+        self.addAsyncCleanup(bridge.shutdown)
+        await bridge.startup()
+
+        # Make worker busy first
+        bridge.schedule_turn("worker", "先做手头工作", requester="you", message_id="m0")
+        await asyncio.wait_for(started.wait(), 2)
+        lead_turn = await asyncio.wait_for(
+            bridge.dispatch_turn("coord", "请分工排查并汇报", requester="you", message_id="m1", delivery="primary"),
+            2,
+        )
+        self.assertEqual(lead_turn.status, "delegated")
+        release.set()
+        while bridge._pending_tasks:
+            await asyncio.wait_for(asyncio.gather(*list(bridge._pending_tasks)), 2)
+        self.assertEqual(lead_turn.status, "done")
+        self.assertIn("最终汇总", lead_turn.reply)
+        summary_turns = [t for t in bridge._turns["coord"] if t.delivery == "summary"]
+        self.assertEqual(len(summary_turns), 1)
+        self.assertEqual(summary_turns[0].status, "done")
+
+    async def test_coordinator_prompt_and_nested_file_change_event(self):
+        from server.cli_driver import CliDriver
+        from server.team_bridge import StubDriver
+
+        roster = ChannelRoster("team", "协作群", self.root, [
+            AgentSpec("coord", "adapter", "Coord", role="架构师", responsibility="方案设计").to_member_spec(),
+            AgentSpec("dev", "adapter", "Dev", role="后端", responsibility="代码实现").to_member_spec(),
+            AgentSpec("qa", "adapter", "QA", role="测试", responsibility="回归验证").to_member_spec(),
+        ], coordinator_name="coord")
+        driver = CliDriver(channel_id="team", project_dir=str(self.root))
+        prompt = driver._prepend_group_context(roster.member("coord"), roster, "请协作分析")
+        self.assertIn("分析问题 → 按成员身份分工 → 收集与核验结果 → 统一向用户汇报", prompt)
+        self.assertIn("plans/", prompt)
+        self.assertIn("reports/", prompt)
+        self.assertIn("plans/implementation-plan.md", driver._turn_pointer("coord"))
+
+        # Verify nested file creation inside a category folder emits files_changed
+        class FileWriterDriver(StubDriver):
+            async def dispatch(self, name, text, requester, bridge):
+                target = bridge._group_dir / "files" / "reports" / "result.md"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("# Result", encoding="utf-8")
+                yield {"type": "text", "text": "已输出 reports/result.md"}
+
+        bridge = TeamBridge(roster, self.store, self.hub, channel_id="team", project_dir=self.root)
+        bridge.driver = FileWriterDriver()
+        self.addAsyncCleanup(bridge.shutdown)
+        await bridge.startup()
+        turn = await bridge.dispatch_turn("coord", "写报告", requester="you", message_id="m-file")
+        file_events = [e for e in turn.events if e.get("type") == "files_changed"]
+        self.assertEqual(len(file_events), 1)
+        self.assertIn("reports/result.md", file_events[0]["new_files"])
+
+
 class HttpTests(TemporaryWorkspace):
     async def test_http_and_websocket_message_file_and_channel_lifecycle(self):
         from fastapi.testclient import TestClient

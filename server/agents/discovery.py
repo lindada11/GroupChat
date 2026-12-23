@@ -76,8 +76,11 @@ class InstallationRegistry:
         paths.extend(_SYSTEM_DIRS)
         paths.extend(self.home / name for name in (
             ".local/bin", "bin", ".npm-global/bin", ".bun/bin", ".claude/local",
-            ".kimi-code/bin", ".kimi/bin", ".cursor/bin", ".cursor-agent/bin",
+            ".kimi-code/bin", ".kimi/bin", ".cursor/bin", ".cursor-agent/bin", ".pi/agent/bin", ".bin", "local/bin",
         ))
+        for variable, subdir in (("CODEX_INSTALL_DIR", ""), ("KIMI_INSTALL_DIR", "bin"), ("PI_CODING_AGENT_DIR", "bin")):
+            if directory := os.environ.get(variable):
+                paths.append(Path(directory).expanduser() / subdir)
         # GUI launches often omit shell-managed Node installation directories.
         paths.extend(sorted((self.home / ".nvm/versions/node").glob("*/bin"))[-32:])
         return list(dict.fromkeys(paths))
@@ -174,6 +177,19 @@ class InstallationRegistry:
                 rows = await asyncio.gather(*(self._discover(backend) for backend in _BACKENDS))
                 self._installations = {row.id: row for row in rows}
                 return rows
+            finally:
+                self.scanning = False
+
+    async def scan_backend(self, backend: str) -> Installation:
+        """Refresh one CLI after installation using the same discovery lock."""
+        if backend not in _BACKENDS:
+            raise ValueError(f"Unsupported agent backend: {backend}")
+        async with self._scan_lock:
+            self.scanning = True
+            try:
+                row = await self._discover(backend)
+                self._installations[backend] = row
+                return row
             finally:
                 self.scanning = False
 

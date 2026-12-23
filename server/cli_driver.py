@@ -42,6 +42,7 @@ from typing import Any, AsyncIterator
 
 from .agents.permissions import uses_acp
 from .config import MemberSpec, split_model_binding
+from .channel_storage import FILE_CATEGORIES, migrate_channel_group_dir
 from .store import DataStore, Message
 from .ws_hub import Hub
 
@@ -75,7 +76,8 @@ class CliDriver:
         # member name -> backend session id for resumption
         self._sessions: dict[str, str] = {}
         self._summaries: dict[str, str] = {}
-        self._state_path = Path(project_dir) / ".groupchat" / "channels" / channel_id / "runtime.json"
+        self._group_dir = migrate_channel_group_dir(project_dir, channel_id)
+        self._state_path = self._group_dir / "runtime.json"
         if self._state_path.exists():
             state = json.loads(self._state_path.read_text(encoding="utf-8"))
             self._sessions = dict(state.get("sessions", {}))
@@ -251,26 +253,40 @@ class CliDriver:
             f"【群聊成员名册】{team}",
             f"你是 @{member.name}（{member.display_name or member.name}），角色：{member.role or '团队成员'}。",
             f"你的职责：{member.responsibility or '未指定'}。",
-            "其他成员：",
         ]
+        coordinator = getattr(roster, "coordinator_name", "")
+        if coordinator == member.name:
+            lines.append(
+                "你同时是本频道的统筹者。当用户提出问题或目标时，请按「分析问题 → 按成员身份分工 → 收集与核验结果 → 统一向用户汇报」闭环推进：\n"
+                "1) 先判断问题复杂度，对照下方成员名册中的角色、经验背景与职责范围；简单问题可直接回答，复杂或多专业问题必须分工协作。\n"
+                "2) 拆分出边界清晰、互不重叠的子任务，通过本轮团队协作规则用 @成员ID 明确交付物、所需资料与验收标准；可并行的工作同时派发，避免重复安排。\n"
+                "3) 跟进成员反馈、核对分歧与验证证据；若存在依赖或阻塞，先协调解决或向群主说明需要决策的点。\n"
+                "4) 收齐实际结果后，站在统筹视角给用户一份清晰、完整、可落地的最终汇报（先给结论，再列出各成员完成情况、验证结果与未决事项）。"
+            )
+        elif coordinator:
+            lines.append(f"本频道统筹者：@{coordinator}。按分工开展任务，并及时同步完成情况、依赖和阻塞，便于统筹者整合结果。")
+        lines.append("其他成员：")
+        other_members = False
         for teammate in roster.members:
             if teammate.name == member.name:
                 continue
+            other_members = True
             label = f"@{teammate.name}（{teammate.display_name or teammate.name}）"
             if teammate.kind == "human":
                 lines.append(f"- {label} · 群主（人类）")
             else:
                 role = teammate.role or "团队成员"
+                if teammate.name == coordinator:
+                    role += " · 统筹者"
                 scope = " ".join(teammate.responsibility.split())[:240]
                 lines.append(f"- {label} · Agent · {role}" + (f" · 职责：{scope}" if scope else ""))
-        if len(lines) == 4:
+        if not other_members:
             lines.append("- 暂无其他成员")
         return "\n".join(lines)
 
     def _prepend_group_context(self, member: MemberSpec, roster: Any, prompt: str) -> str:
         """Seed a new runtime session with identities, notice, and group resources."""
-        proj = Path(self.project_dir)
-        group_dir = proj / ".groupchat" / "channels" / self.channel_id
+        group_dir = self._group_dir
         files_dir = group_dir / "files"
         transcript_dir = group_dir / "transcript"
 
@@ -283,7 +299,7 @@ class CliDriver:
             "4) 涉及到改动代码/写文件时，在项目工作目录内操作；完成后只在群里简短说明结果，详细计划和过程写入群文件。\n"
             "5) 群聊消息按天记录在 %s/YYYY-MM-DD.md，这是共享的外部记忆；不要默认把全部历史读进上下文，按需要翻阅：最近消息用 tail -n 120 %s/$(date +%%Y-%%m-%%d).md，关键词用 rg -n -i --glob '*.md' '关键词' %s/，按消息 id 看前后文用 rg -n -C 8 --fixed-strings 'id:消息ID' %s/，更早记录先 ls %s/ 再按日期查看。\n"
             "6) 如需修改群公告，在回复末尾用 [NOTICE]新公告内容[/NOTICE] 标记提出建议，群主审核后生效。\n"
-            "7) 可直接写文件到 %s 上传群文件；群文件中的计划、设计和记录要保持可读、可复用。\n"
+            "7) 可直接写文件到 %s 上传群文件；请按当前频道的分类目录归档，不要把文件全部平铺在根目录。随着项目推进，你也可以新建、调整或整理分类子目录（如 plans/、research/、design/、reports/ 或贴合业务的目录）。\n"
             % (
                 files_dir, transcript_dir, transcript_dir, transcript_dir,
                 transcript_dir, transcript_dir, files_dir,
@@ -305,12 +321,30 @@ class CliDriver:
             if notice:
                 blocks.append(f"## 群公告 (Group Notice)\n{notice}")
         try:
-            files = sorted(p.name for p in files_dir.iterdir() if p.is_file()) if files_dir.exists() else []
+            folders = sorted(
+                p.relative_to(files_dir).as_posix() + "/"
+                for p in files_dir.rglob("*")
+                if p.is_dir()
+                and not p.is_symlink()
+                and not any(part.startswith(".") for part in p.relative_to(files_dir).parts)
+            ) if files_dir.exists() else []
+            files = sorted(
+                p.relative_to(files_dir).as_posix()
+                for p in files_dir.rglob("*")
+                if p.is_file()
+                and not p.is_symlink()
+                and not p.name.endswith(".groupchat.tmp")
+                and not any(part.startswith(".") for part in p.relative_to(files_dir).parts)
+            ) if files_dir.exists() else []
         except Exception:
-            files = []
-        if files:
-            listing = "\n".join(f"- {f}" for f in files)
-            blocks.append(f"## 群文件 (Group Files, in {files_dir})\n{listing}")
+            folders, files = [], []
+        if folders or files:
+            lines = []
+            if folders:
+                lines.append("当前目录：" + "、".join(folders))
+            if files:
+                lines.extend(f"- {f}" for f in files)
+            blocks.append(f"## 群文件 (Group Files, in {files_dir})\n" + "\n".join(lines))
         if blocks:
             parts.append("\n\n".join(blocks))
 
@@ -326,7 +360,7 @@ class CliDriver:
         Sent every turn (not just first) because the CLI resumes its own
         session across turns and the first-turn preamble isn't re-injected.
         """
-        group_dir = Path(self.project_dir) / ".groupchat" / "channels" / self.channel_id
+        group_dir = self._group_dir
         transcript_dir = str(group_dir / "transcript")
         files_dir = str(group_dir / "files")
         return (
@@ -337,10 +371,10 @@ class CliDriver:
             f"更早记录先 ls {transcript_dir}/ 再按日期查看。）\n\n"
             "【群聊回复规范】\n"
             "- 群里的最终回复要精简，默认控制在 3–5 行或约 400 字以内，只写结论、已完成内容和下一步。\n"
-            f"- 详细实施计划、任务拆解、设计说明、测试记录和长日志必须落盘到 {files_dir}/；"
-            f"优先更新 {files_dir}/implementation-plan.md，个人细节可写 {files_dir}/plan-{member_name}.md。\n"
+            f"- 详细实施计划、调研资料、设计说明、执行报告与长日志必须分类落盘到 {files_dir}/ 对应子目录（优先沿用本频道已有分类目录，也可按需新建或整理子目录），避免平铺在根目录；"
+            f"计划类文件可放在 {files_dir}/plans/implementation-plan.md 或 {files_dir}/plans/plan-{member_name}.md。\n"
             "- 多步骤任务开始前先写/更新计划，执行过程中更新状态，完成后标记已完成和验证结果。\n"
-            "- 写完群文件后，群里只报告文件名和一句摘要，不要粘贴整份计划、代码或工具输出。\n"
+            "- 写完群文件后，群里只报告相对路径（如 reports/xxx.md）和一句摘要，不要粘贴整份计划、代码或工具输出。\n"
             "- 默认直接推进，不要逐条播报常规过程；只有遇到阻塞、风险、需求不清或需要 owner 决策时才在群里提问，用“问题：”明确说明影响和需要的决策。\n"
             "- 不要把未验证的推测说成已完成；工具调用细节会在执行轨迹中展示，无需重复转发。"
         )

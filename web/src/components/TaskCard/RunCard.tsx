@@ -7,7 +7,7 @@ import { toast } from "../../feedback";
 import { Icon } from "../Icon";
 
 const labels: Record<string, string> = {
-  queued: "已排队", running: "执行中", waiting: "待你确认", done: "已完成", error: "执行失败",
+  queued: "已排队", running: "执行中", waiting: "待你确认", delegated: "等待汇总", done: "已完成", error: "执行失败",
   expired: "确认超时", denied: "请求已拒绝", cancelled: "已停止", skipped: "已跳过",
 };
 
@@ -36,10 +36,19 @@ export function RunCard({ run, channelId, onTrace, onMessage, summary = false, r
     <div className="run-inline-head">
       <span className="run-inline-member">
         {run.proactive && <span>主动巡查 · </span>}
-        {run.parent_turn_id && <span>{run.requester ? `由 @${run.requester} 唤醒 · ` : "子任务 · "}</span>}
+        {!run.proactive && run.delivery === "primary" && <span>主 Agent · </span>}
+        {!run.proactive && run.delivery === "context" && <span>近期跟进 · </span>}
+        {!run.proactive && run.delivery === "summary" && <span>统筹汇总 · </span>}
+        {run.parent_turn_id && run.delivery !== "summary" && <span>{run.requester ? `由 @${run.requester} 唤醒 · ` : "子任务 · "}</span>}
         @{run.member}
       </span>
-      <span className="run-inline-state">{run.proactive && run.status === "skipped" ? "暂无待办" : labels[run.status] || run.status}</span>
+      <span className="run-inline-state">
+        {run.proactive && run.status === "skipped"
+          ? "暂无待办"
+          : run.delivery === "context" && run.status === "skipped"
+            ? "已阅静默"
+            : labels[run.status] || run.status}
+      </span>
       <div className="run-inline-actions">
         <button type="button" disabled={run.status === "queued"} onClick={() => onTrace(run.member, run.turn_id)}><Icon name="activity" size={13} />查看轨迹</button>
         {summary && onMessage && run.message_id && <button type="button" onClick={() => onMessage(run.message_id)}>原消息</button>}

@@ -41,14 +41,14 @@ export function RuntimeList({ installations, onAdd, addDisabled = false }: { ins
   </div>;
 }
 
-export function Welcome({ onCreate, onSettings }: { onCreate: () => void; onSettings: () => void }) {
+export function Welcome({ onCreate, onSettings, onInstall }: { onCreate: () => void; onSettings: () => void; onInstall: () => void }) {
   const runtime = useRuntimeDiscovery();
   return <section className="welcome-workspace">
     <div className="welcome-intro">
       <div className="welcome-mark"><Icon name="layers" size={27} /></div>
       <h1>和你的 Agent 一起工作</h1>
       <p>选择一个项目，组建团队。所有成员都在你的电脑上运行，拥有独立的角色和会话。</p>
-      <div className="welcome-actions"><button className="button button-primary" onClick={onCreate}><Icon name="plus" size={16} />创建第一个频道</button><button className="button button-quiet" onClick={onSettings}>运行时设置</button></div>
+      <div className="welcome-actions"><button className={`button ${runtime.available.length ? "button-primary" : "button-quiet"}`} onClick={onCreate}><Icon name="plus" size={16} />创建第一个频道</button><button className={`button ${runtime.available.length ? "button-quiet" : "button-primary"}`} onClick={onInstall}><Icon name="terminal" size={16} />安装 Agent</button><button className="button button-quiet" onClick={onSettings}>运行时设置</button></div>
     </div>
     <div className="welcome-runtime-panel">
       <header><div><h2>本地 Agent</h2><p>{runtime.scanning ? "正在检测电脑上的 CLI…" : `已发现 ${runtime.available.length} 种运行时`}</p></div><button className="button button-quiet button-small" disabled={runtime.scanning} onClick={() => void runtime.rescan()}><Icon name="refresh" size={13} />重新检测</button></header>

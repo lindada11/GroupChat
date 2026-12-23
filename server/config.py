@@ -25,6 +25,7 @@ import yaml
 
 from .agents.permissions import ToolPermissions
 from .settings import application_home
+from .channel_storage import channel_group_dir, legacy_channel_group_dir, migrate_channel_group_dir
 
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
@@ -186,6 +187,7 @@ class ChannelSpec:
     proactive_interval_minutes: int = 0
     member_configs: list[dict] = field(default_factory=list)
     agent_wakeup_enabled: bool = True
+    coordinator_name: str = ""
 
     @property
     def group_dir(self) -> Path:
@@ -195,7 +197,7 @@ class ChannelSpec:
         several channels. Everything that belongs to one chat therefore
         lives below its stable channel id.
         """
-        return self.project_dir / ".groupchat" / "channels" / self.id
+        return channel_group_dir(self.project_dir, self.id)
 
     @property
     def files_dir(self) -> Path:
@@ -205,7 +207,7 @@ class ChannelSpec:
     def transcript_dir(self) -> Path:
         """Per-day markdown chat transcript for this channel.
 
-        Layout: ``.groupchat/channels/<channel_id>/transcript/``.
+        Layout: ``.groupchat/channels/.<channel_id>/transcript/``.
 
         One file per local day (``YYYY-MM-DD.md``), append-only. This is the
         canonical chat history — the server reads it back for the history API,
@@ -229,10 +231,18 @@ class ChannelRoster:
     members: list[MemberSpec]
     notice: str = ""
     background: str = ""
+    coordinator_name: str = ""
 
     @property
     def agent_members(self) -> list[MemberSpec]:
         return [m for m in self.members if m.kind == "external_cli"]
+
+    @property
+    def primary_agent_name(self) -> str:
+        agents = self.agent_members
+        if any(member.name == self.coordinator_name for member in agents):
+            return self.coordinator_name
+        return agents[0].name if agents else ""
 
     def member(self, name: str) -> MemberSpec | None:
         for m in self.members:
@@ -285,6 +295,7 @@ class Config:
             members=members,
             notice=channel.notice,
             background=channel.background,
+            coordinator_name=channel.coordinator_name if any(m.kind == "external_cli" and m.name == channel.coordinator_name for m in members) else "",
         )
 
     # --- dynamic channel/member management ---
@@ -387,6 +398,8 @@ class Config:
             return False
         c.agent_names.remove(agent_name)
         c.member_configs = [m for m in c.member_configs if m["name"] != agent_name]
+        if c.coordinator_name == agent_name:
+            c.coordinator_name = ""
         self._save_state()
         return True
 
@@ -397,6 +410,7 @@ class Config:
         c.notice = notice
         # also persist to this channel's scoped notice.md so agents read it
         try:
+            migrate_channel_group_dir(c.project_dir, c.id)
             c.group_dir.mkdir(parents=True, exist_ok=True)
             c.notice_path.write_text(notice, encoding="utf-8")
         except Exception:
@@ -426,6 +440,7 @@ class Config:
                     "proactive_agents": list(c.proactive_agents),
                     "proactive_interval_minutes": c.proactive_interval_minutes,
                     "agent_wakeup_enabled": c.agent_wakeup_enabled,
+                    "coordinator_name": c.coordinator_name,
                     "member_configs": c.member_configs,
                 }
                 for c in self.channels
@@ -704,19 +719,24 @@ def load_config(path: Path | None = None) -> Config:
         if c.notice:
             continue
         try:
-            if c.notice_path.exists():
-                c.notice = c.notice_path.read_text(encoding="utf-8")
+            notice = c.notice_path
+            if not notice.exists():
+                notice = legacy_channel_group_dir(c.project_dir, c.id) / "notice.md"
+            if notice.exists():
+                c.notice = notice.read_text(encoding="utf-8")
         except Exception:
             pass
     return cfg
 
 
 def _channel_spec_from_dict(c: dict, agents: list[AgentSpec]) -> ChannelSpec:
+    names = c.get("agents", [a.name for a in agents])
+    coordinator = c.get("coordinator_name", "")
     return ChannelSpec(
         id=c["id"],
         name=c.get("name", c["id"]),
         project_dir=Path(c["project_dir"]).expanduser(),
-        agent_names=c.get("agents", [a.name for a in agents]),
+        agent_names=names,
         human_name=c.get("human", "you"),
         notice=c.get("notice", ""),
         background=c.get("background", ""),
@@ -725,6 +745,7 @@ def _channel_spec_from_dict(c: dict, agents: list[AgentSpec]) -> ChannelSpec:
         proactive_interval_minutes=int(c.get("proactive_interval_minutes", 0) or 0),
         member_configs=list(c.get("member_configs", [])),
         agent_wakeup_enabled=bool(c.get("agent_wakeup_enabled", True)),
+        coordinator_name=coordinator if isinstance(coordinator, str) and coordinator in names else "",
     )
 
 

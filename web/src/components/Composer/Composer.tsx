@@ -14,11 +14,14 @@ export function Composer({ mention, onMentionHandled }: { mention?: { name: stri
   const [sending, setSending] = useState(false);
   const [allowDelegation, setAllowDelegation] = useState(false);
   const [receipt, setReceipt] = useState("");
-  const agentWakeup = useChat(state => state.channels.find(channel => channel.id === state.activeChannel)?.agent_wakeup_enabled);
+  const activeChannelMeta = useChat(state => state.channels.find(channel => channel.id === state.activeChannel));
+  const agentWakeup = activeChannelMeta?.agent_wakeup_enabled;
   const ref = useRef<HTMLTextAreaElement>(null);
   const agents = members.filter((member) => member.kind === "external_cli");
+  const primaryAgent = activeChannelMeta?.primary_agent_name || activeChannelMeta?.coordinator_name || agents[0]?.name || "";
   const handles = [...new Set([...text.matchAll(/@([A-Za-z0-9][A-Za-z0-9_-]*|[\p{L}\p{N}]+)/gu)].map(match => match[1]))];
   const selectedAgents = agents.filter(member => handles.includes(member.name));
+  const hasDispatchTarget = selectedAgents.length > 0 || Boolean(primaryAgent);
   const unknown = handles.filter(handle => !members.some(member => member.name === handle));
   const mentionToken = text.slice(0, ref.current?.selectionStart ?? text.length).match(/(?:^|\s)@([^\s@]*)$/);
   const choices = agents.filter((member) => !mentionToken || `${member.name} ${member.display_name}`.toLowerCase().includes(mentionToken[1].toLowerCase()));
@@ -50,7 +53,7 @@ export function Composer({ mention, onMentionHandled }: { mention?: { name: stri
     setShowMentions(false);
     setSending(true);
     try {
-      const dispatched = await postMessage("you", value, allowDelegation && selectedAgents.length > 0);
+      const dispatched = await postMessage("you", value, allowDelegation && hasDispatchTarget);
       setText("");
       setAllowDelegation(false);
       setReceipt(dispatched.length ? `已派给 ${dispatched.map(name => `@${name}`).join("、")}` : "已发送群消息，没有派发任务");
@@ -148,8 +151,10 @@ export function Composer({ mention, onMentionHandled }: { mention?: { name: stri
         />
         <div className="composer-footer">
           <button className="mention-trigger" disabled={!agents.length || sending} onClick={() => { setShowMentions(!showMentions); setSelection(0); ref.current?.focus(); }} aria-label="选择 Agent">@<span>指定成员</span></button>
-          <span className="composer-target-status">{selectedAgents.length ? `派给 ${selectedAgents.length} 位 Agent` : "群消息"}</span>
-          {selectedAgents.length > 0 && (agentWakeup
+          <span className="composer-target-status">
+            {selectedAgents.length ? `派给 ${selectedAgents.length} 位 Agent` : primaryAgent ? `主 Agent @${primaryAgent} 回复` : "群消息"}
+          </span>
+          {hasDispatchTarget && (agentWakeup
             ? <span className="delegate-toggle">Agent 可互相唤醒</span>
             : <label className="delegate-toggle"><input type="checkbox" checked={allowDelegation} onChange={event => setAllowDelegation(event.target.checked)} />本轮允许派子任务</label>)}
           <button className="send-button" onClick={send} disabled={!text.trim() || sending || !activeChannel} title="发送消息" aria-label="发送消息">

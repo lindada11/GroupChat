@@ -6,7 +6,7 @@ import { AgentIcon } from "./AgentIcon";
 import { Icon } from "./Icon";
 import { MessageContent } from "./MessageContent";
 import { RunCard, type OpenTrace } from "./TaskCard/RunCard";
-import { canPreview, FilePreview, type GroupFileEntry } from "./GroupFiles/FilePreview";
+import { canPreview, encodeFilePath, FilePreview, type GroupFileEntry } from "./GroupFiles/FilePreview";
 
 interface Archive {
   id: string;
@@ -24,11 +24,13 @@ function localDate(value: number, options: Intl.DateTimeFormatOptions) {
   return new Date(value * 1000).toLocaleString("zh-CN", options);
 }
 
-export function ChatStream({ members, onTrace, jumpTo, revision }: {
+export function ChatStream({ members, onTrace, jumpTo, revision, searchOpen = false, onSearchOpenChange }: {
   members: Member[];
   onTrace: OpenTrace;
   jumpTo: { id: string } | null;
   revision: number;
+  searchOpen?: boolean;
+  onSearchOpenChange?: (open: boolean) => void;
 }) {
   const { messages, connected, addQuote, loadingChannel, activeChannel, runs, filesVersion } = useChat();
   const feed = useRef<HTMLDivElement>(null);
@@ -183,19 +185,21 @@ export function ChatStream({ members, onTrace, jumpTo, revision }: {
   const memberByName = new Map(members.map(member => [member.name, member]));
   let lastDay = "";
   const showSearchResults = searching && !history && !archives;
+  const showToolbar = searchOpen || Boolean(history || archives || searching);
   return <div className="chat-history-pane">
-    <div className="feed-toolbar chat-history-toolbar">
+    {showToolbar && <div className="feed-toolbar chat-history-toolbar">
       <span className="feed-count">{history?.label || (showSearchResults ? `${searchResult?.length ?? "…"} 条结果` : `${messages.length} 条消息`)}</span>
       <div className="history-controls">
         {(history || archives) ? <button className="button button-quiet button-small" onClick={closeHistory}>{searching ? "返回搜索" : "回到对话"}</button>
           : <>
-            <label className="message-search"><Icon name="layers" size={13} /><input aria-label="搜索频道历史" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索频道历史" /></label>
+            <label className="message-search"><Icon name="search" size={13} /><input aria-label="搜索频道历史" autoFocus={searchOpen && !searching} value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索频道历史…" /></label>
             <button className="button button-quiet button-small" aria-pressed={showFilters} onClick={() => setShowFilters(value => !value)}>筛选</button>
             <button className="button button-quiet button-small" onClick={() => void toggleArchives()} disabled={!activeChannel}>归档</button>
+            {onSearchOpenChange && !searching && <button type="button" className="codex-icon-btn" onClick={() => { setShowFilters(false); onSearchOpenChange(false); }} aria-label="关闭搜索栏" title="关闭"><Icon name="close" size={14} /></button>}
           </>}
       </div>
-    </div>
-    {showFilters && !history && !archives && <div className="history-filters">
+    </div>}
+    {showToolbar && showFilters && !history && !archives && <div className="history-filters">
       <label>成员<select aria-label="搜索成员" value={author} onChange={event => setAuthor(event.target.value)}>
         <option value="">所有成员</option>
         {members.map(member => <option key={member.name} value={member.name}>{memberLabel(member)} · @{member.name}</option>)}
@@ -254,7 +258,7 @@ export function ChatStream({ members, onTrace, jumpTo, revision }: {
               {human && message.mentions.length > 0 && <div className="dispatch-receipt">已派给 {message.mentions.map(name => `@${name}`).join("、")}</div>}
               {!human && <div className="message-attachments">{files.filter(file => message.text.includes(file.name)).map(file => canPreview(file)
                 ? <button className="button button-quiet button-small" key={file.id} onClick={() => setPreview(file)}><Icon name="file" size={13} />{file.name}</button>
-                : <a className="button button-quiet button-small" key={file.id} href={`/api${channelPath}/files/${encodeURIComponent(file.id)}`} download={file.name}><Icon name="file" size={13} />{file.name}</a>)}</div>}
+                : <a className="button button-quiet button-small" key={file.id} href={`/api${channelPath}/files/${encodeFilePath(file.id)}`} download={file.name.split("/").pop() || file.name}><Icon name="file" size={13} />{file.name}</a>)}</div>}
             </div>
           </article>
           {activeChannel && !showSearchResults && grouped.get(message.id)?.map(run =>

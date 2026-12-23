@@ -322,6 +322,14 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         await registry.scan()
         self.assertEqual(registry.get("kimi").status, "available")
 
+    async def test_refresh_discovers_pi_in_its_official_managed_bin_directory(self):
+        installed = self.executable(self.root / ".pi/agent/bin/pi", "Pi 1.8.0")
+        registry = self.registry()
+        result = await registry.scan_backend("pi")
+        self.assertEqual(result.status, "available")
+        self.assertEqual(result.executable, str(installed))
+        self.assertEqual(registry.get("codex").status, "missing")
+
     async def test_discovered_cli_can_find_its_sibling_runtime(self):
         directory = self.root / ".nvm/versions/node/v20/bin"
         self.executable(directory / "agent-runtime", "Codex CLI 1.2.3")

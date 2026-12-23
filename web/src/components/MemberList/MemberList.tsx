@@ -6,7 +6,7 @@ import { confirmAction, toast } from "../../feedback";
 import { memberLabel, memberSubline } from "../../member-display";
 import { api, errorText, type Installation } from "../../workspace-api";
 
-export function MemberList({ onOpenContext, onMention, onManage }: { onOpenContext: (name: string) => void; onMention?: (name: string) => void; onManage?: () => void }) {
+export function MemberList({ onOpenContext, onMention, onManage, coordinatorName, primaryAgentName }: { onOpenContext: (name: string) => void; onMention?: (name: string) => void; onManage?: () => void; coordinatorName?: string; primaryAgentName?: string }) {
   const { members, agentStatus, loadMembers } = useChat();
   const agents = members.filter((member) => member.kind === "external_cli");
   const humans = members.filter((member) => member.kind === "human");
@@ -20,7 +20,7 @@ export function MemberList({ onOpenContext, onMention, onManage }: { onOpenConte
     try {
       const response = await fetch(`/api/channels/${id}/members/${encodeURIComponent(name)}`, { method: "DELETE" });
       if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || `移除失败 (${response.status})`);
-      await loadMembers();
+      await Promise.all([loadMembers(), useChat.getState().loadChannels()]);
     } catch (error) {
       toast(error instanceof Error ? error.message : "移除失败", "error");
     }
@@ -55,7 +55,14 @@ export function MemberList({ onOpenContext, onMention, onManage }: { onOpenConte
               <button type="button" className="member-copy member-open-button" onClick={() => onOpenContext(member.name)} title="打开执行轨迹">
                 <strong>{memberLabel(member)}</strong>
                 <span><StatusBadge status={status} /> {memberSubline(member)}</span>
-                <small className={`member-state-label is-${status}`}>{statusLabel(status)}</small>
+                <small className={`member-state-label is-${status}`}>
+                  {statusLabel(status)}
+                  {coordinatorName === member.name
+                    ? <span className="coordinator-badge">统筹者</span>
+                    : !coordinatorName && primaryAgentName === member.name
+                      ? <span className="coordinator-badge is-primary">主 Agent</span>
+                      : null}
+                </small>
                 {member.runtime_detail && <small className={`member-runtime-detail is-${status}`}>{member.runtime_detail}</small>}
               </button>
               <div className="member-actions">

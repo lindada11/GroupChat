@@ -20,6 +20,9 @@ class MessagePostError(ValueError):
     """A message cannot be posted to the requested channel/member."""
 
 
+RECENT_REPLY_INTERVAL = 3
+
+
 async def post_channel_message(
     registry,
     store: DataStore,
@@ -31,7 +34,7 @@ async def post_channel_message(
     message_id: str | None = None,
     allow_delegation: bool = False,
 ) -> tuple[Message, list[str]]:
-    """Persist one human message and dispatch any mentioned agents.
+    """Persist a human message, route it, and notify recent conversation participants.
 
     ``message_id`` is optional so an adapter can reserve an id before
     persisting the message.  That lets the adapter suppress the immediate
@@ -52,8 +55,10 @@ async def post_channel_message(
     if not text:
         raise MessagePostError("message text is empty")
 
-    known = {member.name for member in roster.members}
-    mentions = parse_mentions(text, known)
+    agent_names = {member.name for member in roster.agent_members}
+    explicit = parse_mentions(text, agent_names)
+    primary = roster.primary_agent_name if not explicit else ""
+    recipients = explicit or ([primary] if primary else [])
     quote_list = list(quotes or [])
     msg = Message(
         id=message_id or uuid.uuid4().hex[:16],
@@ -61,25 +66,28 @@ async def post_channel_message(
         author=author,
         author_kind="human",
         text=text,
-        mentions=mentions,
+        mentions=recipients,
         avatar=author_spec.avatar,
         quotes=quote_list,
     )
-    agent_mentions = [
-        name
-        for name in mentions
-        if (roster.member(name) and roster.member(name).kind == "external_cli")
-    ]
     async with store.conversation_lock(channel_id):
-        await store.append_message(msg)
-        bridge = await registry.get_or_create_bridge(channel_id) if agent_mentions else None
+        recent = await store.append_message(msg, recent_limit=RECENT_REPLY_INTERVAL if agent_names else 0)
+        readers = list(dict.fromkeys(
+            item["author"] for item in recent
+            if item["author_kind"] == "external_cli" and item["author"] in agent_names and item["author"] not in recipients
+        ))
+        bridge = await registry.get_or_create_bridge(channel_id) if recipients or readers else None
         if bridge is not None:
             clean_text = strip_mentions(text)
             shared_chain = WakeChain()
-            for name in agent_mentions:
+            for name in recipients:
                 bridge.schedule_turn(
                     name, clean_text, requester=author, quotes=quote_list,
                     message_id=msg.id, allow_delegation=allow_delegation,
                     wake_chain=shared_chain.for_root(name),
+                    delivery="primary" if name == primary else "direct",
                 )
-    return msg, agent_mentions
+            for name in readers:
+                bridge.schedule_turn(name, text, requester=author, quotes=quote_list,
+                                     message_id=msg.id, delivery="context")
+    return msg, recipients

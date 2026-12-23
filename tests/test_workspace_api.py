@@ -132,6 +132,44 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/settings").json()["default_preparer_id"], "kimi")
         self.assertEqual(self.client.put("/api/agent-installations/unknown", json={"argv": ["anything"]}).status_code, 400)
 
+    def test_coordinator_is_persisted_channel_local_and_editable(self):
+        from server.cli_driver import CliDriver
+        from server.config import load_config
+
+        path = self.root / "members.yaml"
+        path.write_text("agents: []\nchannels: []\n", encoding="utf-8")
+        self.cfg._state_path = self.root / "channels.state.yaml"
+        members = [{"name": name, "backend": "kimi"} for name in ("developer", "architect", "reviewer")]
+        body = {"name": "Team", "project_dir": str(self.root), "members": members, "coordinator_name": "architect"}
+        response = self.client.post("/api/channels", json=body)
+        self.assertEqual(response.status_code, 200, response.text)
+        channel_id = response.json()["id"]
+        self.assertEqual(response.json()["coordinator_name"], "architect")
+        self.assertEqual(load_config(path).channel(channel_id).coordinator_name, "architect")
+        roster = self.cfg.roster_for(self.cfg.channel(channel_id))
+        driver = CliDriver(channel_id=channel_id, project_dir=str(self.root))
+        self.assertIn("你同时是本频道的统筹者", driver._roster_context(roster.member("architect"), roster))
+        self.assertIn("本频道统筹者：@architect", driver._roster_context(roster.member("developer"), roster))
+        profile = f"/api/channels/{channel_id}/profile"
+        self.assertEqual(self.client.put(profile, json={"coordinator_name": "you"}).status_code, 400)
+        self.assertEqual(self.client.put(profile, json={"coordinator_name": "reviewer"}).status_code, 200)
+        self.assertEqual(self.client.get("/api/channels").json()["channels"][0]["coordinator_name"], "reviewer")
+        self.assertEqual(self.client.delete(f"/api/channels/{channel_id}/members/reviewer").status_code, 200)
+        self.assertEqual(self.client.get(f"/api/channels/{channel_id}/info").json()["coordinator_name"], "")
+
+    def test_agent_install_catalog_and_same_origin_contract(self):
+        data = self.client.get("/api/agent-installers").json()
+        self.assertEqual(len(data["installers"]), 7)
+        kimi = next(item for item in data["installers"] if item["backend"] == "kimi")
+        self.assertEqual(kimi["installation"]["status"], "available")
+        path = "/api/agent-installers/kimi/install"
+        self.assertEqual(self.client.post(path, json={"confirm": False}).status_code, 422)
+        self.assertEqual(self.client.post(path, json={"confirm": True}, headers={"Origin": "https://wrong.example"}).status_code, 403)
+        result = self.client.post(path, json={"confirm": True}, headers={"Origin": "http://testserver"})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["status"], "completed")
+        self.assertEqual(self.client.post("/api/agent-installers/unknown/install", json={"confirm": True}).status_code, 404)
+
     def test_setup_http_job_creates_group_and_returns_progress(self):
         blueprint = {"version": 1, "name": "自动群", "background": "自动配置", "notice": "", "members": [
             {"name": "coder", "backend": "kimi", "installation_id": "kimi", "role": "开发"}], "files": []}
@@ -201,7 +239,7 @@ class WorkspaceApiTests(unittest.TestCase):
     def test_nested_group_file_edit_and_revision_conflict(self):
         cid = self.create_group()
         files_dir = self.cfg.channel(cid).files_dir
-        (files_dir / "design").mkdir()
+        (files_dir / "design").mkdir(exist_ok=True)
         (files_dir / "design/notes.md").write_text("before")
         files = self.client.get(f"/api/channels/{cid}/files").json()["files"]
         self.assertEqual(files[0]["name"], "design/notes.md")
@@ -213,6 +251,105 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(self.client.put(f"/api/channels/{cid}/files/design/notes.md", json=body).status_code, 409)
         self.assertEqual((files_dir / "design/notes.md").read_text(), "after")
         self.assertEqual(self.client.get(f"/api/channels/{cid}/files/design/notes.md").content, b"after")
+
+    def test_channel_uses_dot_prefixed_dir_and_migrates_legacy_dir(self):
+        from server.channel_storage import channel_group_dir, legacy_channel_group_dir, migrate_channel_group_dir
+        cid = self.create_group()
+        channel = self.cfg.channel(cid)
+        self.assertTrue(channel.group_dir.name.startswith("."))
+        self.assertEqual(channel.group_dir.resolve(), channel_group_dir(self.root.resolve(), cid))
+        # Simulate a legacy channel directory from an older version and verify atomic migration.
+        legacy_dir = legacy_channel_group_dir(self.root, "legacy-chat")
+        (legacy_dir / "files").mkdir(parents=True)
+        (legacy_dir / "files" / "old-note.md").write_text("legacy content", encoding="utf-8")
+        (legacy_dir / "notice.md").write_text("legacy notice", encoding="utf-8")
+        migrated = migrate_channel_group_dir(self.root, "legacy-chat")
+        self.assertEqual(migrated.name, ".legacy-chat")
+        self.assertFalse(legacy_dir.exists())
+        self.assertEqual((migrated / "files" / "old-note.md").read_text(encoding="utf-8"), "legacy content")
+        self.assertEqual((migrated / "notice.md").read_text(encoding="utf-8"), "legacy notice")
+
+    def test_group_files_dynamic_folders_rename_delete_and_file_ops(self):
+        # Channel created with agent/user-defined folders only creates those folders (no hardcoded defaults).
+        created_ch = self.client.post("/api/channels", json={
+            "name": "Dynamic Folders",
+            "project_dir": str(self.root),
+            "members": [{"name": "reviewer", "backend": "kimi"}],
+            "folders": ["experiments", "reports"],
+            "files": [{"path": "experiments/baseline.md", "content": "# Baseline"}],
+        })
+        self.assertEqual(created_ch.status_code, 200, created_ch.text)
+        cid = created_ch.json()["id"]
+        listing = self.client.get(f"/api/channels/{cid}/files")
+        self.assertEqual(listing.status_code, 200)
+        payload = listing.json()
+        self.assertEqual(payload["folders"], ["experiments", "reports"])
+
+        # User creates a custom subfolder
+        created = self.client.post(f"/api/channels/{cid}/file-folders", json={"folder": "research/benchmarks"})
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertEqual(created.json()["folder"], "research/benchmarks")
+        self.assertEqual(self.client.post(f"/api/channels/{cid}/file-folders", json={"folder": "../escape"}).status_code, 400)
+
+        # User renames a folder containing files
+        renamed_dir = self.client.post(
+            f"/api/channels/{cid}/file-folders/rename",
+            json={"old_folder": "experiments", "new_folder": "runs"},
+        )
+        self.assertEqual(renamed_dir.status_code, 200, renamed_dir.text)
+        self.assertEqual(renamed_dir.json()["folder"], "runs")
+        self.assertEqual(
+            self.client.post(
+                f"/api/channels/{cid}/file-folders/rename",
+                json={"old_folder": "runs", "new_folder": "runs/sub"},
+            ).status_code,
+            400,
+        )
+        files_dir = self.cfg.channel(cid).files_dir
+        self.assertTrue((files_dir / "runs/baseline.md").is_file())
+        self.assertFalse((files_dir / "experiments").exists())
+
+        # User uploads into reports, renames file, moves file, and deletes file
+        uploaded = self.client.post(
+            f"/api/channels/{cid}/files",
+            files={"file": ("summary.md", b"# Summary", "text/markdown")},
+            data={"folder": "reports"},
+        )
+        self.assertEqual(uploaded.status_code, 200, uploaded.text)
+        up_id = uploaded.json()["id"]
+        renamed_file = self.client.post(
+            f"/api/channels/{cid}/file-rename",
+            json={"file_id": up_id, "new_name": "final-summary.md"},
+        )
+        self.assertEqual(renamed_file.status_code, 200, renamed_file.text)
+        listed_names = [f["name"] for f in self.client.get(f"/api/channels/{cid}/files").json()["files"]]
+        self.assertIn("reports/final-summary.md", listed_names)
+
+        # Non-empty folder delete in empty mode returns 409; move_to_root moves files out safely
+        self.assertEqual(
+            self.client.post(f"/api/channels/{cid}/file-folders/delete", json={"folder": "runs", "mode": "empty"}).status_code,
+            409,
+        )
+        moved_out = self.client.post(
+            f"/api/channels/{cid}/file-folders/delete",
+            json={"folder": "runs", "mode": "move_to_root"},
+        )
+        self.assertEqual(moved_out.status_code, 200, moved_out.text)
+        self.assertTrue((files_dir / "baseline.md").is_file())
+        self.assertFalse((files_dir / "runs").exists())
+
+        # Delete file via DELETE endpoint
+        deleted_file = self.client.delete(f"/api/channels/{cid}/files/baseline.md")
+        self.assertEqual(deleted_file.status_code, 200, deleted_file.text)
+        self.assertFalse((files_dir / "baseline.md").exists())
+
+        # Delete folder and contents via delete_all
+        deleted_all = self.client.post(
+            f"/api/channels/{cid}/file-folders/delete",
+            json={"folder": "reports", "mode": "delete_all"},
+        )
+        self.assertEqual(deleted_all.status_code, 200, deleted_all.text)
+        self.assertFalse((files_dir / "reports").exists())
 
     def test_creating_channel_preserves_files_from_preparation_draft(self):
         result = self.client.post("/api/channels", json={

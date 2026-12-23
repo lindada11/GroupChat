@@ -18,6 +18,7 @@ from .cli_driver import CliDriver
 from .config import ChannelRoster, MemberSpec
 from .mention import strip_mentions
 from .store import DataStore, Message, Quote
+from .channel_storage import migrate_channel_group_dir
 from .ws_hub import Hub
 
 log = logging.getLogger("groupchat.bridge")
@@ -48,6 +49,8 @@ class TurnRecord:
     draft: str = ""
     detail: str = ""
     updated_at: float = 0
+    delivery: str = "direct"  # direct / primary / context / summary
+    summary_results: list[str] = field(default_factory=list)
 
 
 class RuntimeDriver(Protocol):
@@ -136,7 +139,7 @@ class TeamBridge:
         self.project_dir = project_dir
         # project_dir is the shared code cwd; channel_id owns all chat
         # artifacts so two chats can safely point at the same repository.
-        self._group_dir = Path(str(project_dir)) / ".groupchat" / "channels" / channel_id
+        self._group_dir = migrate_channel_group_dir(project_dir, channel_id)
         self._trace_dir = self._group_dir / "traces"
         self._group_dir.mkdir(parents=True, exist_ok=True)
         self._turns: dict[str, list[TurnRecord]] = {}
@@ -344,6 +347,8 @@ class TeamBridge:
         """One proactive scan turn for one agent."""
         transcript_dir = self._group_dir / "transcript"
         scope = member.responsibility or member.role or member.display_name or "本群角色"
+        if self.roster.coordinator_name == member.name:
+            scope += "；统筹频道目标、成员分工、尚未解决的依赖、执行进度和成果汇总。"
         notice_path = self._group_dir / "notice.md"
         notice = self.roster.notice
         try:
@@ -393,6 +398,7 @@ class TeamBridge:
         message_id: str = "", parent_turn_id: str = "", allow_delegation: bool = False,
         wake_chain: WakeChain | None = None,
         queued_turn: TurnRecord | None = None,
+        delivery: str = "direct", summary_results: list[str] | None = None,
     ) -> TurnRecord | None:
         """Serialize each member's turns, keeping it active through final persistence."""
         if self._resetting:
@@ -409,6 +415,7 @@ class TeamBridge:
                         message_id=message_id, parent_turn_id=parent_turn_id, allow_delegation=allow_delegation,
                         wake_chain=wake_chain or WakeChain({member_name}),
                         queued_turn=queued_turn,
+                        delivery=delivery, summary_results=summary_results,
                     )
                 except asyncio.CancelledError:
                     turn = self._active_turns.get(member_name)
@@ -480,6 +487,7 @@ class TeamBridge:
             "turn_id": turn.turn_id, "member": turn.member, "message_id": turn.message_id,
             "requester": turn.requester, "wakeups": turn.wakeups,
             "proactive": turn.proactive,
+            "delivery": turn.delivery,
             "reply_id": turn.reply_id, "parent_turn_id": turn.parent_turn_id,
             "prompt": turn.prompt, "status": turn.status, "detail": turn.detail,
             "draft": turn.draft if active else "", "updated_at": turn.updated_at,
@@ -501,8 +509,10 @@ class TeamBridge:
             member.name for member in self.roster.agent_members
             if member.name != turn.member and wake_chain.can_claim(member.name)
         ]
-        auto_wakeup = self.agent_wakeup_enabled and not proactive
-        can_delegate = not proactive and bool(names) and (auto_wakeup or turn.allow_delegation)
+        can_assign = not proactive and turn.delivery not in {"context", "summary"}
+        auto_wakeup = self.agent_wakeup_enabled and can_assign
+        can_delegate = can_assign and bool(names) and (auto_wakeup or turn.allow_delegation)
+        coordinating = turn.member == self.roster.coordinator_name
         if can_delegate:
             prompt += (
                 "\n\n【本轮团队协作】可唤醒的同频道成员：" + "、".join(f"@{name}" for name in names)
@@ -512,11 +522,26 @@ class TeamBridge:
                    '\n用独立的 [DELEGATE][{"member":"成员ID","task":"具体任务"}][/DELEGATE] 提交。')
                 + "\n需要对方执行的任务请在群聊回复里提交，计划文件用于查阅。以系统反馈的实际派发结果为准。"
             )
+            if coordinating:
+                prompt += (
+                    "\n你是统筹者，先分析用户问题和成员名册中的角色、能力背景与职责。简单问题直接回答；需协作时，"
+                    "挑选最合适的成员，将任务拆成边界清楚、可独立执行的子任务，标明目标、所需资料、交付物和验收标准。"
+                    "并行安排互不冲突的工作；对共享文件或代码明确责任，避免重复分工。提交任务后等待实际执行结果，"
+                    "核对不同成员的结论、补足必要信息，再向用户汇报整体答案、完成情况、验证和未解决的问题。"
+                )
         collected: list[str] = []
         async for event in self.driver.dispatch(turn.member, prompt, turn.requester, self):
             if event.get("type") == "text":
                 collected.append(event["text"])
             yield event
+        if turn.delivery in {"primary", "summary"} and _is_no_action("".join(collected)) and turn.status not in {"error", "cancelled"}:
+            collected.clear()
+            yield {"type": "reply_retry", "text": "正在补充对用户的回复"}
+            clarification = f"用户需要明确的文字回复。请对这项请求给出直接且真实的答复，无法完成时说明原因。\n\n{turn.prompt}"
+            async for event in self.driver.dispatch(turn.member, clarification, turn.requester, self):
+                if event.get("type") == "text":
+                    collected.append(event["text"])
+                yield event
         if not can_delegate or turn.status in {"error", "cancelled"} or not (self.agent_wakeup_enabled or turn.allow_delegation):
             return
         message = "".join(collected)
@@ -532,6 +557,7 @@ class TeamBridge:
         waiting: dict[str, asyncio.Task] = {}
         handoffs: list[dict] = []
         results: list[str] = []
+        has_queued = False
         for name, task in requests:
             if len(handoffs) >= MAX_HANDOFFS_PER_REPLY:
                 break
@@ -543,13 +569,14 @@ class TeamBridge:
                 continue
             lock = self._member_locks.get(name)
             queued = bool(self._scheduled_members.get(name) or (lock and lock.locked()))
+            has_queued = has_queued or queued
             child = self.schedule_turn(
                 name, task[:8000], requester=turn.member, message_id=turn.message_id,
                 parent_turn_id=turn.turn_id,
-                wake_chain=wake_chain.for_child(name, waiting=not queued),
+                wake_chain=wake_chain.for_child(name, waiting=coordinating or not queued),
             )
             handoffs.append({"member": name, "status": "queued" if queued else "dispatched"})
-            if queued:
+            if queued and not coordinating:
                 results.append(f"@{name} 已排队，将在当前任务后处理。")
             else:
                 waiting[name] = child
@@ -559,28 +586,78 @@ class TeamBridge:
             return
         targets = "、".join(f'@{item["member"]}' for item in handoffs)
         yield {"type": "delegating", "text": f"已派给 {targets}", "wakeups": handoffs}
+        if coordinating and has_queued:
+            # Release the coordinator's member lock while queued teammates
+            # finish earlier work. A separate summary turn waits for actual
+            # results, avoiding cross-task lock cycles and premature reports.
+            continuation = asyncio.create_task(
+                self._complete_coordination(turn, waiting, results, _visible_draft(message).strip()),
+                name=f"coordination-summary-{turn.turn_id}",
+            )
+            self._pending_tasks.add(continuation)
+            continuation.add_done_callback(self._pending_tasks.discard)
+            yield {"type": "coordination_pending", "text": f"已安排 {targets}，等待各成员完成子任务后汇总给你。"}
+            return
         if waiting:
-            completed = await asyncio.gather(*waiting.values(), return_exceptions=True)
-            for name, child in zip(waiting, completed):
-                if isinstance(child, TurnRecord):
-                    results.append(f"@{name} [{child.status}]：{child.reply or child.detail or '无输出'}")
-                else:
-                    results.append(f"@{name} 子任务已中断。")
-        follow_up = (
-            f"原始任务：{turn.prompt}\n以下是本次派活结果，请据实向用户汇报。"
-            "如有缺失或失败，请明确说明。本轮汇报无需再次派活，请优先直接输出文字汇总，"
-            "不要因写文件或工具确认被拒/超时而静默结束。\n\n"
-            + "\n\n".join(results or ["未找到可派发的有效子任务。"])[:18000]
-        )
-        if notes := _visible_draft(message).strip():
-            follow_up += f"\n\n你的前一轮分析及分工：\n{notes}"
-        follow_up_has_text = False
+            results.extend(await self._completed_child_results(waiting))
+        follow_up = self._coordination_report_prompt(turn, results, _visible_draft(message).strip())
+        follow_up_text = []
         async for event in self.driver.dispatch(turn.member, follow_up, turn.requester, self):
             if event.get("type") == "text" and str(event.get("text") or "").strip():
-                follow_up_has_text = True
+                follow_up_text.append(event["text"])
             yield event
-        if not follow_up_has_text and turn.status != "cancelled":
+        if _is_no_action("".join(follow_up_text)) and turn.status != "cancelled":
             yield {"type": "follow_up_fallback", "results": list(results)}
+
+    @staticmethod
+    async def _completed_child_results(children: dict[str, asyncio.Task]) -> list[str]:
+        completed = await asyncio.gather(*children.values(), return_exceptions=True)
+        return [
+            (f"@{name} [{child.status}]：{child.reply or child.detail or '无输出'}"[:6000]
+             if isinstance(child, TurnRecord) else f"@{name} 子任务已中断。")
+            for name, child in zip(children, completed)
+        ]
+
+    @staticmethod
+    def _coordination_report_prompt(turn: TurnRecord, results: list[str], notes: str) -> str:
+        prompt = (
+            f"原始任务：{turn.prompt}\n以下是本次派活结果，请据实向用户汇报。"
+            "结合原问题整合各成员的实际结论，核对分歧、证据和验收标准，先给明确答案，再说明完成内容、验证结果与尚未解决的问题。"
+            "本轮汇报无需再次派活，请直接输出文字汇总；如果缺少或失败的子任务，请清楚说明。\n\n"
+            + "\n\n".join(results or ["未找到可派发的有效子任务。"])[:18000]
+        )
+        if notes:
+            prompt += f"\n\n你的前一轮分析及分工：\n{notes}"
+        return prompt
+
+    async def _complete_coordination(self, turn: TurnRecord, children: dict[str, asyncio.Task], results: list[str], notes: str) -> None:
+        try:
+            results.extend(await self._completed_child_results(children))
+            if turn.status == "cancelled":
+                return
+            report = await self.schedule_turn(
+                turn.member, self._coordination_report_prompt(turn, results, notes), requester=turn.requester,
+                message_id=turn.message_id, parent_turn_id=turn.turn_id, delivery="summary", summary_results=results,
+            )
+            if report is None:
+                raise RuntimeError("未能启动统筹汇报")
+            turn.status = report.status
+            turn.detail = "已收齐子任务结果并汇报" if report.status == "done" else report.detail
+            turn.reply = report.reply
+            turn.reply_id = report.reply_id or turn.reply_id
+            turn.ended_at = report.ended_at or time.time()
+        except asyncio.CancelledError:
+            turn.status, turn.detail, turn.ended_at = "cancelled", "统筹汇报已停止", time.time()
+            raise
+        except Exception as exc:
+            turn.status, turn.detail, turn.ended_at = "error", str(exc), time.time()
+        finally:
+            for event in reversed(turn.events):
+                if event.get("type") == "turn_end":
+                    event["status"] = turn.status
+                    break
+            self._persist_turn(turn)
+            await self._publish_run(turn)
 
     async def task_runs(self) -> list[dict]:
         by_id = {turn.turn_id: turn for group in self._turns.values() for turn in group}
@@ -628,7 +705,7 @@ class TeamBridge:
         task = self.schedule_turn(
             turn.member, turn.prompt, requester=turn.requester, quotes=turn.quotes,
             message_id=turn.message_id, parent_turn_id=turn.parent_turn_id, allow_delegation=turn.allow_delegation,
-            wake_chain=wake_chain,
+            wake_chain=wake_chain, delivery=turn.delivery, summary_results=turn.summary_results,
         )
         task.add_done_callback(lambda _: self._retrying.discard(turn_id))
 
@@ -645,6 +722,7 @@ class TeamBridge:
         message_id: str = "", parent_turn_id: str = "", allow_delegation: bool = False,
         wake_chain: WakeChain,
         queued_turn: TurnRecord | None = None,
+        delivery: str = "direct", summary_results: list[str] | None = None,
     ) -> TurnRecord:
         """Send ``text`` to the named agent member and stream its reply as chat.
 
@@ -673,6 +751,7 @@ class TeamBridge:
             message_id=message_id, parent_turn_id=parent_turn_id,
             quotes=quotes or [], allow_delegation=allow_delegation,
             proactive=proactive,
+            delivery=delivery, summary_results=summary_results or [],
         )
         turn.status = "running"
         turn.prompt = text
@@ -685,7 +764,14 @@ class TeamBridge:
         prompt = text
         if quotes:
             prompt = self._format_quote_block(quotes, self._group_dir / "transcript") + "\n\n---\n\n" + text
-        if parent_turn_id:
+        if delivery == "primary":
+            prompt = ("【主 Agent 回复】用户这条消息未指定 @Agent，由你负责回应。结合问题与群内身份选择直接回答或组织协作；"
+                      "需要其他成员时先分工、后汇总，最终必须向用户提供清楚的文字答复。简单交流直接回复。\n\n" + prompt)
+        elif delivery == "context":
+            prompt = ("【近期对话跟进】这是用户的新消息，你最近在群中回复过。根据你之前的回复和职责判断是否值得回应。"
+                      "有与自己相关的补充、澄清、纠错或实质性回答时简短回复；若其他成员正在处理且没有新增信息，仅输出 [NO_ACTION] 保持静默。"
+                      "这次是上下文阅读，可选择回答；请避免重复执行任务、修改项目或继续唤醒成员。\n\n" + prompt)
+        if parent_turn_id and delivery != "summary":
             if requester in wake_chain.active:
                 source = f"这项任务由同频道成员 @{requester} 唤醒，对方正在等待你的结果并会自动汇总。请直接完成并回复结果，无需在行首再 @{requester}。"
             else:
@@ -705,10 +791,10 @@ class TeamBridge:
         await self._publish_run(turn)
 
         reply_chunks: list[str] = []
-        follow_up_fallback: list[str] = []
-        # snapshot files before the turn so we can detect new uploads
+        follow_up_fallback: list[str] = list(turn.summary_results)
+        # snapshot files before the turn so we can detect new uploads (including categorized subfolders)
         files_dir = self._group_dir / "files"
-        files_before = {f.name for f in files_dir.iterdir() if f.is_file()} if files_dir.exists() else set()
+        files_before = _scan_group_files(files_dir)
         try:
             async for ev in self._task_events(turn, prompt, wake_chain, proactive=proactive):
                 etype = ev.get("type")
@@ -757,7 +843,7 @@ class TeamBridge:
                     reply_chunks.append(ev.get("text", ""))
                     if time.time() - turn.updated_at >= 0.12:
                         turn.draft = _visible_draft("".join(reply_chunks))
-                        if proactive and _is_no_action(turn.draft):
+                        if (proactive or turn.delivery == "context") and _is_no_action(turn.draft):
                             turn.draft = ""
                         await self._publish_run(turn)
                 elif etype == "delegating":
@@ -765,6 +851,15 @@ class TeamBridge:
                     turn.draft = ""
                     turn.wakeups = list(ev["wakeups"])
                     turn.detail = str(ev["text"])
+                elif etype == "reply_retry":
+                    reply_chunks.clear()
+                    turn.draft = ""
+                    turn.detail = str(ev["text"])
+                elif etype == "coordination_pending":
+                    reply_chunks.clear()
+                    reply_chunks.append(str(ev["text"]))
+                    turn.status = "delegated"
+                    turn.detail = "等待成员结果后自动汇报"
                 elif etype == "wakeup_skipped":
                     turn.detail = str(ev["text"])
                 elif etype == "tool_call":
@@ -779,7 +874,7 @@ class TeamBridge:
                     turn.status = "error"
                 elif etype == "cancelled":
                     turn.status = "cancelled"
-                if etype in {"input_request", "input_resolved", "delegating", "wakeup_skipped", "tool_call", "tool_result", "permission_denied", "error"}:
+                if etype in {"input_request", "input_resolved", "delegating", "coordination_pending", "reply_retry", "wakeup_skipped", "tool_call", "tool_result", "permission_denied", "error"}:
                     await self._publish_run(turn)
         except Exception as exc:
             turn.status = "error"
@@ -788,7 +883,9 @@ class TeamBridge:
             self._set_member_health(member_name, health_state, str(exc))
             err = f"[{member_name}] dispatch error: {exc}"
             turn.detail = str(exc)
-            turn.reply_id = await self._post_agent_message(member_name, err)
+            if turn.delivery != "context":
+                turn.reply = _format_follow_up_fallback(turn, turn.summary_results) if turn.summary_results else err
+                turn.reply_id = await self._post_agent_message(member_name, turn.reply)
             error_event = {"type": "error", "turn_id": turn.turn_id, "member": member_name, "error": str(exc)}
             end_event = {"type": "turn_end", "turn_id": turn.turn_id, "member": member_name, "status": "error"}
             ready_event = {"type": "status", "member": member_name, "turn_id": turn.turn_id, "status": health_state}
@@ -805,11 +902,15 @@ class TeamBridge:
             self._persist_turn(turn)
             await self._publish_run(turn)
             return turn
-        if turn.status not in ("error", "cancelled"):
+        if turn.status not in ("error", "cancelled", "delegated"):
             turn.status = "done"
             self._set_member_health(member_name, "ready", "")
+        elif turn.status == "delegated":
+            self._set_member_health(member_name, "ready", "等待子任务结果")
         turn.ended_at = time.time()
         turn.reply = "".join(reply_chunks).strip()
+        if (turn.delivery in {"primary", "summary"} or follow_up_fallback) and _is_no_action(turn.reply):
+            turn.reply = ""
         if not turn.reply and turn.status == "done":
             _mark_incomplete(turn)
             if turn.status != "done":
@@ -824,7 +925,11 @@ class TeamBridge:
             if m:
                 proposal_text = m.group(1).strip()
                 turn.reply = re.sub(r"\s*\[NOTICE\].*?\[/NOTICE\]\s*", "", turn.reply, flags=re.DOTALL).strip()
-        if proactive and _is_no_action(turn.reply):
+        if turn.delivery == "context" and _is_no_action(turn.reply):
+            if turn.status == "done":
+                turn.status, turn.detail = "skipped", "已阅读近期对话，选择静默"
+            turn.reply = ""
+        elif proactive and _is_no_action(turn.reply):
             if turn.status == "done":
                 if turn.reply:
                     turn.status, turn.detail = "skipped", "巡查完成，暂无待跟进事项"
@@ -832,8 +937,14 @@ class TeamBridge:
                 else:
                     turn.status, turn.detail = "error", "Agent 没有返回巡查结果"
                     self._set_member_health(member_name, "error", turn.detail)
-        elif turn.reply:
-            turn.reply_id = await self._post_agent_message(member_name, turn.reply)
+        else:
+            if turn.delivery in {"primary", "summary"} and not turn.reply and turn.status != "cancelled":
+                if turn.status == "done":
+                    turn.status, turn.detail = "error", "未生成有效回复"
+                    self._set_member_health(member_name, "error", turn.detail)
+                turn.reply = f"已收到你的消息，但本轮未能完成答复（{turn.detail or '执行失败'}）。请查看执行记录或重试。"
+            if turn.reply:
+                turn.reply_id = await self._post_agent_message(member_name, turn.reply)
         # --- create notice proposal if agent proposed one ---
         if proposal_text:
             prop = {
@@ -853,7 +964,7 @@ class TeamBridge:
                 self.team_name, member_name, proposal_event
             )
         # --- detect new files uploaded during the turn ---
-        files_after = {f.name for f in files_dir.iterdir() if f.is_file()} if files_dir.exists() else set()
+        files_after = _scan_group_files(files_dir)
         new_files = files_after - files_before
         if new_files:
             files_event = {
@@ -981,6 +1092,8 @@ class TeamBridge:
                     quotes=[Quote(**item) for item in data.get("quotes", [])],
                     allow_delegation=bool(data.get("allow_delegation")),
                     proactive=bool(data.get("proactive", str(data.get("prompt", "")).startswith("【主动巡查】"))),
+                    delivery=str(data.get("delivery", "direct")),
+                    summary_results=list(data.get("summary_results") or []),
                     wakeups=next((event["wakeups"] for event in data.get("events") or [] if event.get("type") == "delegating" and "wakeups" in event), []),
                     detail=str(data.get("detail") or ""),
                     updated_at=float(data.get("updated_at") or data.get("ended_at") or 0),
@@ -990,6 +1103,8 @@ class TeamBridge:
                 continue
             if turn.status == "done" and not turn.reply:
                 _mark_incomplete(turn)
+            if turn.status == "delegated":
+                turn.status, turn.detail = "cancelled", "服务重启时统筹汇报尚未完成，可重新发起或查看已有成员回复"
             self._turns.setdefault(turn.member, []).append(turn)
             restored += 1
         if restored:
@@ -1027,6 +1142,8 @@ class TeamBridge:
             "quotes": [quote.to_dict() for quote in turn.quotes],
             "allow_delegation": turn.allow_delegation,
             "proactive": turn.proactive,
+            "delivery": turn.delivery,
+            "summary_results": turn.summary_results,
             "detail": turn.detail,
             "updated_at": turn.updated_at,
         }
@@ -1221,6 +1338,23 @@ def _mark_incomplete(turn: TurnRecord) -> None:
         turn.status, turn.detail = "denied", "成员工具权限拒绝了请求，任务已结束"
     elif "denied" in answers.values():
         turn.status, turn.detail = "denied", "请求已拒绝，任务已结束"
+
+
+def _scan_group_files(files_dir: Path) -> set[str]:
+    if not files_dir.exists():
+        return set()
+    root = files_dir.resolve()
+    found: set[str] = set()
+    for path in files_dir.rglob("*"):
+        if not path.is_file() or path.is_symlink() or path.name.endswith(".groupchat.tmp"):
+            continue
+        if not path.resolve().is_relative_to(root):
+            continue
+        rel = path.relative_to(files_dir)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        found.add(rel.as_posix())
+    return found
 
 
 def _is_no_action(reply: str) -> bool:

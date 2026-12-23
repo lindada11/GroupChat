@@ -27,6 +27,8 @@ from .channels import ChannelRegistry
 from .settings import WorkspaceSettings
 from .channel_setups import ChannelSetupService
 from .identity_drafts import IdentityDraftService
+from .channel_storage import migrate_channel_group_dir
+from .agents.installer import AgentInstallerService
 from . import __version__
 
 log = logging.getLogger("groupchat")
@@ -36,7 +38,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 def create_installation_registry(settings):
     from .agents.discovery import InstallationRegistry
     values = settings.to_dict()
-    return InstallationRegistry(Path.home(), extra_dirs=values["extra_cli_dirs"], overrides=values["cli_overrides"])
+    return InstallationRegistry(Path.home(), extra_dirs=settings.cli_search_dirs(), overrides=values["cli_overrides"])
 
 
 def _migrate_legacy_group_artifacts(config) -> None:
@@ -121,7 +123,11 @@ def _migrate_legacy_group_artifacts(config) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     config = load_config()
+    for channel in config.channels:
+        migrate_channel_group_dir(channel.project_dir, channel.id)
     _migrate_legacy_group_artifacts(config)
+    for channel in config.channels:
+        channel.files_dir.mkdir(parents=True, exist_ok=True)
     store = DataStore(config.data_dir)
     hub = Hub(store)
     settings = WorkspaceSettings()
@@ -147,6 +153,7 @@ async def lifespan(app: FastAPI):
     app.state.installations = installations
     app.state.setups = ChannelSetupService(registry, settings, installations)
     app.state.identity_drafts = IdentityDraftService(config, settings, installations)
+    app.state.agent_installers = AgentInstallerService(settings, installations)
 
     async def scan_installations():
         try:
@@ -172,6 +179,7 @@ async def lifespan(app: FastAPI):
             scan_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await scan_task
+        await app.state.agent_installers.close()
         await app.state.setups.close()
         await registry.shutdown_all()
 

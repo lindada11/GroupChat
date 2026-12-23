@@ -16,9 +16,10 @@ from pathlib import Path
 from typing import Any
 
 from .config import ChannelRoster, ChannelSpec, Config, MemberSpec, make_channel_id
-from .profiles import normalize_members, validate_files
+from .profiles import normalize_members, validate_files, validate_folders
 from .store import DataStore
 from .team_bridge import TeamBridge
+from .channel_storage import legacy_channel_group_dir
 from .ws_hub import Hub
 
 log = logging.getLogger("groupchat.channels")
@@ -63,6 +64,8 @@ class ChannelRegistry:
                     "proactive_agents": list(c.proactive_agents),
                     "proactive_interval_minutes": c.proactive_interval_minutes,
                     "agent_wakeup_enabled": c.agent_wakeup_enabled,
+                    "coordinator_name": c.coordinator_name,
+                    "primary_agent_name": self.config.roster_for(c).primary_agent_name,
                 }
             )
         return out
@@ -130,7 +133,8 @@ class ChannelRegistry:
     async def create_channel(
         self, name: str, project_dir: Path, member_names: list[str | dict], notice: str = "",
         *, background: str = "", channel_id: str | None = None,
-        files: list[dict] | None = None, agent_wakeup_enabled: bool = True,
+        files: list[dict] | None = None, folders: list[str] | None = None,
+        agent_wakeup_enabled: bool = True, coordinator_name: str = "",
     ) -> ChannelSpec:
         """Create a new channel bound to a project dir + member subset + notice.
 
@@ -140,7 +144,10 @@ class ChannelRegistry:
         if not name.strip() or len(name) > 200 or len(background) > 100000:
             raise ValueError("invalid channel name or background")
         names, records = normalize_members(self.config, member_names)
+        if not isinstance(coordinator_name, str) or (coordinator_name and coordinator_name not in names):
+            raise ValueError("统筹者必须是当前频道的 Agent 成员")
         prepared_files = validate_files(files or [])
+        prepared_folders = validate_folders(folders or [])
         cid = channel_id or make_channel_id(name)
         existing_ids = {c.id for c in self.config.channels}
         if channel_id and cid in existing_ids:
@@ -158,8 +165,9 @@ class ChannelRegistry:
             background=background,
             member_configs=records,
             agent_wakeup_enabled=agent_wakeup_enabled,
+            coordinator_name=coordinator_name,
         )
-        if spec.group_dir.exists():
+        if spec.group_dir.exists() or legacy_channel_group_dir(project_dir, cid).exists():
             raise ValueError("channel artifact directory already exists")
         previous_channels = list(self.config.channels)
         previous_deleted = set(self.config._deleted_channel_ids)
@@ -167,6 +175,8 @@ class ChannelRegistry:
             spec.files_dir.mkdir(parents=True, exist_ok=False)
             if notice:
                 spec.notice_path.write_text(notice, encoding="utf-8")
+            for folder in prepared_folders:
+                (spec.files_dir / folder).mkdir(parents=True, exist_ok=True)
             for item in prepared_files:
                 target = spec.files_dir / item["path"]
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -230,7 +240,7 @@ class ChannelRegistry:
         if spec is None:
             return False
         proactive_fields = {"proactive_enabled", "proactive_agents", "proactive_interval_minutes"}
-        allowed = {"name", "background", "notice", "agent_wakeup_enabled"} | proactive_fields
+        allowed = {"name", "background", "notice", "agent_wakeup_enabled", "coordinator_name"} | proactive_fields
         if set(changes) - allowed:
             raise ValueError("unknown channel profile field")
         for key in ("name", "background", "notice"):
@@ -238,6 +248,10 @@ class ChannelRegistry:
                 raise ValueError("invalid profile value")
         if "name" in changes and not changes["name"].strip():
             raise ValueError("channel name must not be empty")
+        if "coordinator_name" in changes:
+            coordinator = changes["coordinator_name"]
+            if not isinstance(coordinator, str) or (coordinator and coordinator not in spec.agent_names):
+                raise ValueError("统筹者必须是当前频道的 Agent 成员")
         for key in ("proactive_enabled", "agent_wakeup_enabled"):
             if key in changes and not isinstance(changes[key], bool):
                 raise ValueError(f"{key} must be a boolean")
@@ -330,6 +344,8 @@ class ChannelRegistry:
             "proactive_agents": list(spec.proactive_agents),
             "proactive_interval_minutes": spec.proactive_interval_minutes,
             "agent_wakeup_enabled": spec.agent_wakeup_enabled,
+            "coordinator_name": spec.coordinator_name,
+            "primary_agent_name": self.config.roster_for(spec).primary_agent_name,
             "member_configs": spec.member_configs,
         }
 

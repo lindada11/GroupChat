@@ -63,7 +63,8 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
         channel = self.cfg.channel(done["channel_id"])
         self.assertEqual((project / "main.py").read_text(), "print('unchanged')")
         self.assertEqual((channel.files_dir / "design/notes.md").read_text(), "设计记录")
-        self.assertTrue((channel.files_dir / "project-brief.md").is_file())
+        self.assertTrue((channel.files_dir / "plans/project-brief.md").is_file())
+        self.assertTrue((channel.files_dir / "plans/implementation-plan.md").is_file())
         self.assertIn("existing payment system", prompts[0])
         self.assertNotIn("SECRET_MUST_NOT_APPEAR", prompts[0])
         self.assertEqual(self.cfg.roster_for(channel).member("developer").background, "熟悉幂等")
@@ -78,6 +79,22 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job["id"], again["id"])
         self.assertEqual(len(self.cfg.channels), 1)
         self.assertTrue(self.cfg.channels[0].project_dir.is_relative_to(self.settings.home / "projects"))
+
+    async def test_generated_team_chooses_coordinator_and_respects_disabled_option(self):
+        blueprint = {**self.blueprint, "members": [
+            {"name": name, "backend": "kimi", "installation_id": "kimi"}
+            for name in ("developer", "architect", "reviewer")
+        ], "coordinator_name": "architect"}
+
+        async def run(installation, prompt, cwd):
+            yield {"type": "text", "text": json.dumps(blueprint)}
+
+        service = self.service(run)
+        for enabled, expected in ((True, "architect"), (False, "")):
+            job = await service.create("new team", preparer_id="kimi", coordinator_enabled=enabled)
+            done = await self.wait(service, job["id"])
+            self.assertEqual(done["status"], "completed", done.get("error"))
+            self.assertEqual(self.cfg.channel(done["channel_id"]).coordinator_name, expected)
 
     async def test_invalid_output_repairs_once_then_can_retry_without_duplicate_group(self):
         calls = []

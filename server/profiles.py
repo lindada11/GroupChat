@@ -5,6 +5,7 @@ import re
 from pathlib import PurePosixPath
 
 from .agents.permissions import ToolPermissions
+from .channel_storage import validated_relative_folder
 from .config import Config
 from .settings import BACKENDS
 
@@ -90,4 +91,23 @@ def validate_files(files: list[dict]) -> list[dict]:
             raise ValueError("generated files exceed total size limit")
         seen.add(name)
         result.append({"path": name, "content": content})
+    return result
+
+
+def validate_folders(folders: list[str]) -> list[str]:
+    """Validate bounded relative directory paths for channel group files."""
+    if not isinstance(folders, list) or len(folders) > 30:
+        raise ValueError("at most 30 group file folders can be created")
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in folders:
+        if not isinstance(item, str):
+            raise ValueError("group file folder names must be strings")
+        cleaned = item.strip().strip("/")
+        if not cleaned:
+            continue
+        normalized = validated_relative_folder(cleaned).as_posix()
+        if normalized not in seen:
+            seen.add(normalized)
+            result.append(normalized)
     return result

@@ -19,7 +19,9 @@ class CreateChannelBody(BaseModel):
     notice: str = ""
     background: str = ""
     agent_wakeup_enabled: bool = True
+    coordinator_name: str = ""
     files: list[dict] = Field(default_factory=list)
+    folders: list[str] = Field(default_factory=list)
 
 
 class AddMemberBody(BaseModel):
@@ -69,7 +71,9 @@ async def create_channel(body: CreateChannelBody, request: Request):
     try:
         spec = await registry.create_channel(body.name.strip(), Path(body.project_dir), body.members,
                                              body.notice, background=body.background,
-                                             agent_wakeup_enabled=body.agent_wakeup_enabled, files=body.files)
+                                             agent_wakeup_enabled=body.agent_wakeup_enabled,
+                                             files=body.files, folders=body.folders,
+                                             coordinator_name=body.coordinator_name)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return registry.channel_info(spec.id)
