@@ -14,7 +14,7 @@ import time
 import tomllib
 from pathlib import Path
 from typing import Any, Callable
-from .processes import launch_environment
+from .processes import launch_environment, resolve_launch_argv, subprocess_group_kwargs
 
 CACHE_TTL = 300.0
 COMMAND_TIMEOUT = 40.0
@@ -67,9 +67,10 @@ def _clean(models: list[dict]) -> list[dict]:
 
 
 async def _run(argv: list[str]) -> str:
+    launch_argv = resolve_launch_argv(argv)
     process = await asyncio.create_subprocess_exec(
-        *argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL, start_new_session=True, env=launch_environment(argv),
+        *launch_argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL, env=launch_environment(argv), **subprocess_group_kwargs(),
     )
     try:
         out, _ = await process.communicate()

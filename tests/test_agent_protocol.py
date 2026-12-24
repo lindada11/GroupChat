@@ -252,17 +252,23 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(system_dirs.stop)
         return module.InstallationRegistry(self.root, **kwargs)
 
-    def executable(self, path, output, delay=0):
+    def _write_cli(self, path: Path, body: str) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"#!{sys.executable}\nimport sys,time\ntime.sleep({delay})\nprint({output!r})\n")
+        if sys.platform == "win32":
+            py_file = path.with_name(path.name + "_stub.py")
+            py_file.write_text(body, encoding="utf-8")
+            cmd_file = path.with_suffix(".cmd")
+            cmd_file.write_text(f'@echo off\r\n"{sys.executable}" "{py_file}" %*\r\n', encoding="utf-8")
+            return cmd_file
+        path.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8")
         path.chmod(0o755)
         return path
 
+    def executable(self, path, output, delay=0):
+        return self._write_cli(path, f"import sys,time\ntime.sleep({delay})\nprint({output!r})\n")
+
     def version_and_help(self, path, version, help_text):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"#!{sys.executable}\nimport sys\nprint({version!r} if '--version' in sys.argv else {help_text!r})\n")
-        path.chmod(0o755)
-        return path
+        return self._write_cli(path, f"import sys\nprint({version!r} if '--version' in sys.argv else {help_text!r})\n")
 
     async def test_agy_and_pi_are_identified_by_help_when_version_is_bare(self):
         self.version_and_help(self.bin / "agy", "1.5.25", "Usage of agy:\n  --print")
@@ -302,7 +308,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.executable(self.root / ".local/bin/cursor-agent", "Cursor Agent 2026.10.20")
         await registry.scan()
         self.assertEqual(registry.get("cursor").status, "available")
-        self.assertTrue(registry.resolve("cursor").executable.endswith("cursor-agent"))
+        self.assertEqual(Path(registry.resolve("cursor").executable).stem.lower(), "cursor-agent")
 
     async def test_override_preserves_argv_prefix_and_does_not_fall_back_if_invalid(self):
         wrapper = self.root / "wrapper.py"
@@ -317,9 +323,16 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError): registry.resolve("codex")
 
     async def test_gui_launch_system_dirs_are_searched(self):
-        self.executable(self.root / "system/bin/kimi", "Kimi Code CLI 1.0.0")
-        registry = self.registry()
-        await registry.scan()
+        if sys.platform == "win32":
+            appdata = self.root / "appdata"
+            self.executable(appdata / "npm" / "kimi", "Kimi Code CLI 1.0.0")
+            with patch.dict(os.environ, {"APPDATA": str(appdata)}):
+                registry = self.registry()
+                await registry.scan()
+        else:
+            self.executable(self.root / "system/bin/kimi", "Kimi Code CLI 1.0.0")
+            registry = self.registry()
+            await registry.scan()
         self.assertEqual(registry.get("kimi").status, "available")
 
     async def test_refresh_discovers_pi_in_its_official_managed_bin_directory(self):
@@ -331,13 +344,17 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(registry.get("codex").status, "missing")
 
     async def test_discovered_cli_can_find_its_sibling_runtime(self):
-        directory = self.root / ".nvm/versions/node/v20/bin"
+        directory = (self.root / "appdata" / "npm") if sys.platform == "win32" else (self.root / ".nvm/versions/node/v20/bin")
         self.executable(directory / "agent-runtime", "Codex CLI 1.2.3")
-        executable = directory / "codex"
-        executable.write_text(f"#!{sys.executable}\nimport subprocess\nsubprocess.run(['agent-runtime'], check=True)\n")
-        executable.chmod(0o755)
-        registry = self.registry()
-        await registry.scan()
+        sibling_cmd = "agent-runtime.cmd" if sys.platform == "win32" else "agent-runtime"
+        self._write_cli(
+            directory / "codex",
+            f"import shutil, subprocess\ncmd = shutil.which({sibling_cmd!r}) or {sibling_cmd!r}\nsubprocess.run([cmd], check=True, shell={sys.platform == 'win32'})\n",
+        )
+        env_patch = {"APPDATA": str(self.root / "appdata")} if sys.platform == "win32" else {}
+        with patch.dict(os.environ, env_patch):
+            registry = self.registry()
+            await registry.scan()
         self.assertEqual(registry.get("codex").status, "available")
 
     async def test_probe_timeout_is_bounded_and_reaps_slow_cli(self):
@@ -349,3 +366,22 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(time.monotonic() - started, 2)
         self.assertEqual(registry.get("kimi").status, "error")
         self.assertIn("timed out", registry.get("kimi").detail)
+
+    async def test_windows_process_helpers_and_pathext_discovery(self):
+        from server.agents import processes
+
+        npm_dir = self.root / "appdata" / "npm"
+        npm_dir.mkdir(parents=True)
+        # npm on Windows installs both an extensionless Unix shim and a .cmd wrapper.
+        (npm_dir / "codex").write_text("#!/bin/sh\n", encoding="utf-8")
+        (npm_dir / "codex.cmd").write_text("@echo off\r\necho codex-cli 1.0.0\r\n", encoding="utf-8")
+        with patch("server.agents.processes.sys.platform", "win32"), \
+             patch.dict(os.environ, {"APPDATA": str(self.root / "appdata"), "PATHEXT": ".EXE;.CMD;.BAT", "COMSPEC": "cmd.exe"}):
+            self.assertEqual(processes.split_command(r'C:\Users\me\codex.exe --flag "hello world"'), [r"C:\Users\me\codex.exe", "--flag", "hello world"])
+            self.assertIn("creationflags", processes.subprocess_group_kwargs())
+            self.assertEqual(processes.resolve_launch_argv([str(npm_dir / "codex.cmd"), "--version"]), ["cmd.exe", "/d", "/c", str(npm_dir / "codex.cmd"), "--version"])
+            self.assertEqual(processes.resolve_launch_argv([r"C:\bin\codex.exe", "--version"]), [r"C:\bin\codex.exe", "--version"])
+            registry = self.registry()
+            candidates = registry._candidates("codex")
+            self.assertTrue(any(argv[0].endswith("codex.cmd") for argv in candidates))
+            self.assertFalse(any(Path(argv[0]).name == "codex" for argv in candidates))

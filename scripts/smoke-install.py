@@ -30,6 +30,8 @@ def main():
         root = Path(temporary).resolve()
         bin_dir = root / "bin"
         bin_dir.mkdir()
+        is_win = sys.platform == "win32"
+        expected_exec: dict[str, str] = {}
         for backend, version, events in [
             ("claude", "2.1.0 (Claude Code)", [
                 {"type": "system", "subtype": "init", "session_id": "smoke-claude"},
@@ -42,14 +44,21 @@ def main():
                 {"type": "agent_end"},
             ]),
         ]:
-            executable = bin_dir / backend
-            executable.write_text(
-                f"#!{sys.executable}\nimport sys, json\n"
+            body = (
+                f"import sys, json\n"
                 f"if '--version' in sys.argv or '--help' in sys.argv:\n    print({version!r})\n"
-                f"else:\n    sys.stdin.read()\n    for event in {events!r}:\n        print(json.dumps(event), flush=True)\n",
-                encoding="utf-8",
+                f"else:\n    sys.stdin.read()\n    for event in {events!r}:\n        print(json.dumps(event), flush=True)\n"
             )
-            executable.chmod(0o755)
+            if is_win:
+                py_script = bin_dir / f"{backend}_stub.py"
+                py_script.write_text(body, encoding="utf-8")
+                executable = bin_dir / f"{backend}.cmd"
+                executable.write_text(f'@echo off\r\n"{sys.executable}" "{py_script}" %*\r\n', encoding="utf-8")
+            else:
+                executable = bin_dir / backend
+                executable.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8")
+                executable.chmod(0o755)
+            expected_exec[backend] = str(executable)
 
         env = dict(os.environ)
         for key in ("GROUPCHAT_HOME", "GROUPCHAT_CONFIG", "GROUPCHAT_DATA_DIR", "GROUPCHAT_SKIP_DISCOVERY"):
@@ -70,7 +79,8 @@ def main():
         def api(path, body=None, method=None):
             return json.loads(request("/api" + path, body, method))
 
-        command = [str(Path(sys.executable).parent / "groupchat"), "--home", str(root / "home"), "--port", str(port)]
+        groupchat_bin = Path(sys.executable).parent / ("groupchat.exe" if is_win else "groupchat")
+        command = [str(groupchat_bin), "--home", str(root / "home"), "--port", str(port)]
         log_path = root / "server.log"
         with log_path.open("wb") as log:
             server = subprocess.Popen(command, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -84,7 +94,7 @@ def main():
 
                 def detected():
                     rows = {row["backend"]: row for row in api("/agent-installations")["installations"]}
-                    return all(rows[backend]["status"] == "available" and rows[backend]["executable"] == str(bin_dir / backend)
+                    return all(rows[backend]["status"] == "available" and rows[backend]["executable"] == expected_exec[backend]
                                for backend in ("claude", "pi"))
 
                 eventually(detected)

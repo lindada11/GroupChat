@@ -7,6 +7,7 @@
 *A local-first multi-agent workspace where humans and CLI coding agents collaborate in one shared project chat.*
 
 [![Python 3.11–3.13](https://img.shields.io/badge/Python-3.11%E2%80%933.13-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Platforms](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-555555)](README.md#快速开始--quick-start)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10a37f.svg)](LICENSE)
 [![CLI Agents](https://img.shields.io/badge/CLI%20Agents-7%20Supported-111111)](README.md#接入你的-agent)
 [![Local First](https://img.shields.io/badge/Local--First-PWA%20Ready-2563eb)](README.md#手机访问)
@@ -74,9 +75,11 @@
 
 ## 快速开始 / Quick Start
 
-环境要求：**Python 3.11–3.13**（优先支持 macOS，兼容 Linux；Windows 可在 WSL 中运行）。内置已构建的前端静态资源，日常使用**无需安装 Node.js**。
+环境要求：**Python 3.11–3.13**，原生支持 **macOS、Linux 与 Windows（含 WSL）**。内置已构建的前端静态资源，日常使用**无需安装 Node.js**。
 
 ### 克隆并安装
+
+**macOS / Linux / Windows（PowerShell，推荐 `uv`）：**
 
 ```bash
 git clone https://github.com/lindada11/GroupChat.git
@@ -88,10 +91,21 @@ groupchat
 如果没有安装 `uv`，使用标准 Python 虚拟环境即可：
 
 ```bash
+# macOS / Linux
 git clone https://github.com/lindada11/GroupChat.git
 cd GroupChat
 python3 -m venv .venv
 source .venv/bin/activate
+python -m pip install .
+groupchat
+```
+
+```powershell
+# Windows PowerShell
+git clone https://github.com/lindada11/GroupChat.git
+cd GroupChat
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
 python -m pip install .
 groupchat
 ```

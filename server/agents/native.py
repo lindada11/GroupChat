@@ -6,7 +6,7 @@ from collections import deque
 import contextlib
 import os
 import signal
-from .processes import launch_environment
+from .processes import launch_environment, resolve_launch_argv, subprocess_group_kwargs
 
 
 async def stop_process(process) -> None:
@@ -23,9 +23,12 @@ async def stream_process(argv, text, member, env, parse_line, *, cwd, processes,
     terminal = False
     try:
         try:
+            launch_argv = resolve_launch_argv(list(argv))
             process = await asyncio.create_subprocess_exec(
-                *argv, cwd=cwd, env=launch_environment(argv, env), stdin=asyncio.subprocess.DEVNULL if stdin_mode == "devnull" else asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
+                *launch_argv, cwd=cwd, env=launch_environment(argv, env),
+                stdin=asyncio.subprocess.DEVNULL if stdin_mode == "devnull" else asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                **subprocess_group_kwargs(),
             )
         except OSError as exc:
             yield {"type": "error", "error": f"failed to launch {argv[0]}: {exc}"}

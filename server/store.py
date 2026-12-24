@@ -17,6 +17,7 @@ import mimetypes
 import os
 import re
 import shutil
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -96,6 +97,29 @@ class GroupFile:
             "created_at": self.created_at,
             "folder": self.folder,
         }
+
+
+def _exclusive_move(source: Path, destination: Path) -> None:
+    """Move ``source`` to ``destination`` without overwriting an existing file."""
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(f"destination already exists: {destination}")
+    try:
+        if sys.platform == "win32":
+            os.link(source, destination)
+        else:
+            os.link(source, destination, follow_symlinks=False)
+    except (NotImplementedError, OSError) as exc:
+        if isinstance(exc, FileExistsError):
+            raise
+        # Fallback for filesystems without hard links (e.g. FAT32/exFAT/cross-device).
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(f"destination already exists: {destination}") from exc
+        shutil.copy2(source, destination)
+    try:
+        source.unlink()
+    except OSError:
+        destination.unlink(missing_ok=True)
+        raise
 
 
 class DataStore:
@@ -809,14 +833,7 @@ class DataStore:
                 raise FileNotFoundError("群文件不存在")
             destination = self._file_folder(team, folder, create=True) / source.name
             if source != destination:
-                # An exclusive hard link keeps the original intact if another
-                # writer has already created a file at the destination.
-                os.link(source, destination, follow_symlinks=False)
-                try:
-                    source.unlink()
-                except OSError:
-                    destination.unlink(missing_ok=True)
-                    raise
+                _exclusive_move(source, destination)
             for gf in self._files.get(team, []):
                 if Path(gf.path) == source:
                     gf.path = str(destination)
@@ -902,12 +919,7 @@ class DataStore:
                         raise FileExistsError(f"根目录已存在同名文件：{src.name}")
                 for src in files_inside:
                     dest = root / src.name
-                    os.link(src, dest, follow_symlinks=False)
-                    try:
-                        src.unlink()
-                    except OSError:
-                        dest.unlink(missing_ok=True)
-                        raise
+                    _exclusive_move(src, dest)
                     for gf in self._files.get(team, []):
                         if Path(gf.path) == src:
                             gf.path = str(dest)
@@ -948,12 +960,7 @@ class DataStore:
                 return match.group(1) if match else destination.relative_to(self._files_dir(team)).as_posix()
             if destination.exists() or destination.is_symlink():
                 raise FileExistsError("同目录下已存在同名文件")
-            os.link(source, destination, follow_symlinks=False)
-            try:
-                source.unlink()
-            except OSError:
-                destination.unlink(missing_ok=True)
-                raise
+            _exclusive_move(source, destination)
             root = self._files_dir(team)
             rel_folder = destination.parent.relative_to(root).as_posix()
             folder = "" if rel_folder == "." else rel_folder

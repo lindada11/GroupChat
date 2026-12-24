@@ -559,8 +559,11 @@ def _initialize_config(path: Path) -> None:
         os.link(temporary, path)
     except FileExistsError:
         pass
+    except OSError:
+        if not path.exists():
+            temporary.replace(path)
     finally:
-        temporary.unlink()
+        temporary.unlink(missing_ok=True)
 
 
 def _load_base_channel_ids(base_path: Path) -> set[str]:

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from server.agents.discovery import Installation
 from server.agents.installer import AgentInstallerService, INSTALLERS, LOG_LIMIT
-from server.settings import WorkspaceSettings
+from server.settings import WorkspaceSettings, venv_bin_dir, venv_python
 
 
 class FakeRegistry:
@@ -93,10 +93,45 @@ class AgentInstallerTests(unittest.IsolatedAsyncioTestCase):
         await service.tasks["jiuwenswarm"]
         target = self.settings.workswarm_env
         self.assertEqual(calls[0], [sys.executable, "-m", "venv", str(target)])
-        self.assertEqual(calls[1][0], str(target / "bin/python"))
+        self.assertEqual(calls[1][0], str(venv_python(target)))
         self.assertEqual(calls[1][-1], "workswarm")
         self.assertEqual(service.jobs["jiuwenswarm"]["status"], "completed")
-        self.assertIn(target / "bin", self.settings.cli_search_dirs())
+        self.assertIn(venv_bin_dir(target), self.settings.cli_search_dirs())
+
+    async def test_windows_installer_uses_powershell_scripts_and_scripts_venv(self):
+        calls = []
+
+        async def run(argv, cwd, emit):
+            calls.append(argv)
+            if "--output" in argv:
+                script = Path(argv[argv.index("--output") + 1])
+                self.assertEqual(script.name, "install.ps1")
+                script.write_text("Write-Host 'ok'\n", encoding="utf-8")
+            elif "-File" in argv:
+                self.registry.install("codex")
+            elif "pip" in argv:
+                self.registry.install("jiuwenswarm")
+
+        with patch("server.agents.installer.sys.platform", "win32"), \
+             patch("server.agents.processes.sys.platform", "win32"), \
+             patch("server.settings.sys.platform", "win32"), \
+             patch("server.agents.installer._powershell_exe", return_value="powershell.exe"), \
+             patch("server.agents.installer._curl_exe", return_value="curl.exe"):
+            service = self.service(run)
+            snap = service.snapshot()
+            codex_row = next(r for r in snap["installers"] if r["backend"] == "codex")
+            self.assertTrue(codex_row["auto_supported"])
+            self.assertIn("install.ps1", codex_row["command"])
+            await service.start("codex")
+            await service.tasks["codex"]
+            self.assertEqual(service.jobs["codex"]["status"], "completed")
+            self.assertEqual(calls[0][-1], INSTALLERS["codex"].windows_source_url)
+            self.assertEqual(calls[1][:4], ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass"])
+
+            await service.start("jiuwenswarm")
+            await service.tasks["jiuwenswarm"]
+            self.assertEqual(service.jobs["jiuwenswarm"]["status"], "completed")
+            self.assertTrue(calls[-1][0].endswith("Scripts/python.exe") or calls[-1][0].endswith("Scripts\\python.exe"))
 
     async def test_missing_detection_is_failure_and_retry_can_succeed(self):
         succeeds = False

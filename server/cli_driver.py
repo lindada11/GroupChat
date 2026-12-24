@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from .agents.permissions import uses_acp
+from .agents.processes import split_command
 from .config import MemberSpec, split_model_binding
 from .channel_storage import FILE_CATEGORIES, migrate_channel_group_dir
 from .store import DataStore, Message
@@ -413,7 +414,7 @@ class CliDriver:
 
     def _native_prefix(self, member: MemberSpec, backend: str) -> list[str]:
         if member.command:
-            return shlex.split(member.command) if isinstance(member.command, str) else list(member.command)
+            return split_command(member.command) if isinstance(member.command, str) else list(member.command)
         overrides = self.settings.to_dict().get("cli_overrides", {}) if self.settings else {}
         if backend in overrides:
             return list(overrides[backend])
@@ -444,7 +445,7 @@ class CliDriver:
                         argv = list(self.installations.resolve(backend, member.command).argv_prefix)
                 else:
                     command = member.command or {"kimi": "kimi", "cursor": "agent", "jiuwenswarm": "jiuwenswarm-acp", "agy": "agy"}[backend]
-                    argv = shlex.split(command) if isinstance(command, str) else list(command)
+                    argv = split_command(command) if isinstance(command, str) else list(command)
                 env = self._env_for(member)
                 effective_model = self._runtime_model_id(member, model_spec)
                 if backend == "kimi" and model_spec is not None and getattr(model_spec, "base_url", ""):
@@ -560,58 +561,49 @@ class CliDriver:
         env = self._env_for(member)
         prefix = self._native_prefix(member, "codex")
         command = shlex.join(prefix)
-        model_flag = ""
-        config_overrides = ""
-        # If a model spec is bound, declare a custom codex provider so the
-        # CLI talks to the model's own base_url with its own key (instead of
-        # the host's default codex account). codex's ``-c`` override path:
-        #   model_providers.<pid>.{name,base_url,env_key}
-        #   model_provider = "<pid>"
-        #   model = "<model id>"
-        # The env var named by env_key carries the api_key.
+        model_args: list[str] = []
+        config_args: list[str] = []
         if model_spec is not None and (model_spec.base_url or model_spec.api_key):
             pid = "gc_model"
             env_key = "OPENAI_API_KEY"
             if model_spec.api_key:
                 env[env_key] = model_spec.api_key
-            ov = (
-                f'-c model_providers.{pid}.name="GroupChat Model" '
-                f'-c model_providers.{pid}.base_url={shlex.quote(model_spec.base_url)} '
-                f'-c model_providers.{pid}.env_key="{env_key}" '
-                f'-c model_provider="{pid}" '
-                f'-c model={shlex.quote(member.model)}'
-            )
-            config_overrides = ov
-            model_flag = f"-m {shlex.quote(member.model)} "
+            config_args = [
+                "-c", f'model_providers.{pid}.name="GroupChat Model"',
+                "-c", f"model_providers.{pid}.base_url={json.dumps(model_spec.base_url)}",
+                "-c", f'model_providers.{pid}.env_key="{env_key}"',
+                "-c", f'model_provider="{pid}"',
+                "-c", f"model={json.dumps(member.model)}",
+            ]
+            model_args = ["-m", member.model]
         elif member.model:
-            model_flag = f"-m {shlex.quote(member.model)} "
+            model_args = ["-m", member.model]
         perms = member.tool_permissions
         if perms.command == "deny" or perms.other == "deny":
-            codex_new_perm = "-s read-only"
-            codex_resume_perm = '-c sandbox_mode="read-only"'
+            codex_new_perm_args = ["-s", "read-only"]
+            codex_resume_perm_args = ["-c", 'sandbox_mode="read-only"']
         elif perms.command == "allow" and perms.other == "allow":
-            codex_new_perm = "--dangerously-bypass-approvals-and-sandbox"
-            codex_resume_perm = "--dangerously-bypass-approvals-and-sandbox"
+            codex_new_perm_args = ["--dangerously-bypass-approvals-and-sandbox"]
+            codex_resume_perm_args = ["--dangerously-bypass-approvals-and-sandbox"]
         else:
             # Preserve network access for workspace tools and configured proxies.
-            codex_new_perm = (
-                "-s workspace-write -c sandbox_workspace_write.network_access=true"
-            )
-            codex_resume_perm = (
-                '-c sandbox_mode="workspace-write" '
-                "-c sandbox_workspace_write.network_access=true"
-            )
+            codex_new_perm_args = [
+                "-s", "workspace-write", "-c", "sandbox_workspace_write.network_access=true",
+            ]
+            codex_resume_perm_args = [
+                "-c", 'sandbox_mode="workspace-write"',
+                "-c", "sandbox_workspace_write.network_access=true",
+            ]
         if sys.platform != "darwin":
             # The BSD script/zsh wrapper below is a macOS-specific workaround.
-            # On other POSIX systems, use the discovered executable directly.
+            # On Linux and Windows, launch the discovered executable directly.
             argv = [*prefix, "exec"]
             if prev_session:
                 argv += ["resume", prev_session, "--json", "--skip-git-repo-check"]
-                argv += shlex.split(f"{codex_resume_perm} {model_flag}{config_overrides}")
+                argv += [*codex_resume_perm_args, *model_args, *config_args]
             else:
                 argv += ["--json", "--skip-git-repo-check"]
-                argv += shlex.split(f"{codex_new_perm} {model_flag}{config_overrides}")
-                argv += [text]
+                argv += [*codex_new_perm_args, *model_args, *config_args, text]
             yield {"type": "status", "text": "codex turn started"}
             async for ev in self._stream_process(
                 argv, text if prev_session else "", member, env, self._parse_codex_line,
@@ -619,6 +611,11 @@ class CliDriver:
             ):
                 yield ev
             return
+
+        codex_new_perm = shlex.join(codex_new_perm_args)
+        codex_resume_perm = shlex.join(codex_resume_perm_args)
+        model_flag = (shlex.join(model_args) + " ") if model_args else ""
+        config_overrides = shlex.join(config_args)
 
         if prev_session:
             inner = (
@@ -929,7 +926,7 @@ class CliDriver:
         if not member.command:
             yield {"type": "error", "error": f"member {member.name} has no command"}
             return
-        argv = list(member.command) if isinstance(member.command, (list, tuple)) else shlex.split(member.command)
+        argv = list(member.command) if isinstance(member.command, (list, tuple)) else split_command(member.command)
         env = self._env_for(member)
         yield {"type": "status", "text": f"{member.command} started"}
         collected: list[str] = []

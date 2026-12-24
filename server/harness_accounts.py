@@ -16,7 +16,7 @@ import tempfile
 import time
 from typing import Any
 
-from .agents.processes import launch_environment, terminate_owned_group
+from .agents.processes import launch_environment, resolve_launch_argv, subprocess_group_kwargs, terminate_owned_group
 
 _PROBE_TIMEOUT = 25.0
 _MAX_OUTPUT = 64 * 1024
@@ -181,13 +181,15 @@ async def _run_command(argv: list[str]) -> tuple[int, str, str]:
     process = None
     with tempfile.TemporaryDirectory(prefix="groupchat-account-probe-") as cwd:
         try:
+            launch_argv = resolve_launch_argv(argv)
             process = await asyncio.create_subprocess_exec(
-                *argv,
+                *launch_argv,
                 cwd=cwd,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                start_new_session=True, env=launch_environment(argv),
+                env=launch_environment(argv),
+                **subprocess_group_kwargs(),
             )
             stdout, stderr = await asyncio.wait_for(process.communicate(), _PROBE_TIMEOUT)
             return (

@@ -4,8 +4,17 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import sys
 
 BACKENDS = ("codex", "claude", "jiuwenswarm", "cursor", "kimi", "agy", "pi")
+
+
+def venv_bin_dir(env_dir: Path) -> Path:
+    return env_dir / ("Scripts" if sys.platform == "win32" else "bin")
+
+
+def venv_python(env_dir: Path) -> Path:
+    return venv_bin_dir(env_dir) / ("python.exe" if sys.platform == "win32" else "python")
 
 
 def application_home() -> Path:
@@ -34,7 +43,7 @@ class WorkspaceSettings:
         return self.home / "cli-tools" / "workswarm"
 
     def cli_search_dirs(self) -> list[Path]:
-        return [Path(p).expanduser() for p in self._values["extra_cli_dirs"]] + [self.workswarm_env / "bin"]
+        return [Path(p).expanduser() for p in self._values["extra_cli_dirs"]] + [venv_bin_dir(self.workswarm_env)]
 
     def update(self, values: dict) -> dict:
         allowed = {"default_preparer_id", "extra_cli_dirs", "projects_dir", "jiuwenswarm_gateway_url"}

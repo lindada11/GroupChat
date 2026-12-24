@@ -16,7 +16,8 @@ import tempfile
 import time
 from typing import Callable
 
-from .processes import terminate_owned_group
+from ..settings import venv_bin_dir, venv_python
+from .processes import is_windows, resolve_launch_argv, subprocess_group_kwargs, terminate_owned_group
 
 
 @dataclass(frozen=True)
@@ -28,25 +29,52 @@ class InstallerSpec:
     shell: str
     login_command: str
     login_hint: str
+    windows_source_url: str = ""
 
 
 INSTALLERS = {
     spec.backend: spec for spec in (
-        InstallerSpec("codex", "Codex", "https://learn.chatgpt.com/docs/cli",
-                      "https://chatgpt.com/codex/install.sh", "sh", "codex login", "登录 ChatGPT 或使用已有的 API 配置。"),
-        InstallerSpec("claude", "Claude Code", "https://code.claude.com/docs/en/setup",
-                      "https://claude.ai/install.sh", "bash", "claude", "按照终端提示完成 Claude 账号登录。"),
-        InstallerSpec("cursor", "Cursor Agent", "https://cursor.com/download",
-                      "https://cursor.com/install", "bash", "agent login", "使用 Cursor 账号登录 CLI。"),
-        InstallerSpec("kimi", "Kimi Code", "https://www.kimi.com/code/docs/en/",
-                      "https://code.kimi.ai/kimi-code/install.sh", "bash", "kimi", "启动后输入 /login 完成授权。"),
-        InstallerSpec("agy", "Antigravity CLI", "https://antigravity.google/docs/getting-started/?app=antigravity&tab=cli",
-                      "https://antigravity.google/cli/install.sh", "bash", "agy", "首次启动时完成 Google 账号认证和终端配置。"),
-        InstallerSpec("pi", "Pi", "https://github.com/earendil-works/pi",
-                      "https://pi.dev/install.sh", "sh", "pi", "启动后输入 /login，选择模型提供方。"),
-        InstallerSpec("jiuwenswarm", "JiuwenSwarm", "https://pypi.org/project/workswarm/",
-                      "https://pypi.org/project/workswarm/", "", "jiuwenswarm-init && jiuwenswarm-start",
-                      "初始化并启动 Gateway，在 JiuwenSwarm 中配置默认模型后即可连接。"),
+        InstallerSpec(
+            "codex", "Codex", "https://learn.chatgpt.com/docs/cli",
+            "https://chatgpt.com/codex/install.sh", "sh", "codex login",
+            "登录 ChatGPT 或使用已有的 API 配置。",
+            windows_source_url="https://chatgpt.com/codex/install.ps1",
+        ),
+        InstallerSpec(
+            "claude", "Claude Code", "https://code.claude.com/docs/en/setup",
+            "https://claude.ai/install.sh", "bash", "claude",
+            "按照终端提示完成 Claude 账号登录。",
+            windows_source_url="https://claude.ai/install.ps1",
+        ),
+        InstallerSpec(
+            "cursor", "Cursor Agent", "https://cursor.com/download",
+            "https://cursor.com/install", "bash", "agent login",
+            "使用 Cursor 账号登录 CLI。",
+            windows_source_url="https://cursor.com/install?win32=true",
+        ),
+        InstallerSpec(
+            "kimi", "Kimi Code", "https://www.kimi.com/code/docs/en/",
+            "https://code.kimi.ai/kimi-code/install.sh", "bash", "kimi",
+            "启动后输入 /login 完成授权。",
+            windows_source_url="https://code.kimi.ai/kimi-code/install.ps1",
+        ),
+        InstallerSpec(
+            "agy", "Antigravity CLI", "https://antigravity.google/docs/getting-started/?app=antigravity&tab=cli",
+            "https://antigravity.google/cli/install.sh", "bash", "agy",
+            "首次启动时完成 Google 账号认证和终端配置。",
+            windows_source_url="https://antigravity.google/cli/install.ps1",
+        ),
+        InstallerSpec(
+            "pi", "Pi", "https://github.com/earendil-works/pi",
+            "https://pi.dev/install.sh", "sh", "pi",
+            "启动后输入 /login，选择模型提供方。",
+            windows_source_url="https://pi.dev/install.ps1",
+        ),
+        InstallerSpec(
+            "jiuwenswarm", "JiuwenSwarm", "https://pypi.org/project/workswarm/",
+            "https://pypi.org/project/workswarm/", "", "jiuwenswarm-init && jiuwenswarm-start",
+            "初始化并启动 Gateway，在 JiuwenSwarm 中配置默认模型后即可连接。",
+        ),
     )
 }
 
@@ -62,9 +90,32 @@ def _is_installed(row) -> bool:
     return row is not None and bool(row.executable) and row.status in INSTALLED_STATUSES
 
 
+def _quote_path(value: str) -> str:
+    if is_windows():
+        return f'"{value}"' if any(ch in value for ch in (" ", "\t", "&")) else value
+    return shlex.quote(value)
+
+
+def _powershell_exe() -> str | None:
+    return shutil.which("pwsh") or shutil.which("powershell.exe") or shutil.which("powershell")
+
+
+def _curl_exe() -> str | None:
+    if is_windows():
+        return shutil.which("curl.exe") or shutil.which("curl")
+    return shutil.which("curl")
+
+
 def _support_error(spec: InstallerSpec) -> str:
-    if sys.platform not in ("darwin", "linux"):
-        return "自动安装支持 macOS、Linux 和 WSL，请参考官方安装文档。"
+    if sys.platform not in ("darwin", "linux", "win32"):
+        return "自动安装支持 macOS、Linux 和 Windows，请参考官方安装文档。"
+    if is_windows():
+        if spec.shell:
+            if not spec.windows_source_url:
+                return "当前平台暂不支持自动安装，请参考官方安装文档。"
+            if not _powershell_exe() or not _curl_exe():
+                return "自动安装需要 PowerShell 和 curl.exe（Windows 10/11 默认内置）。"
+        return ""
     if spec.shell and (not shutil.which("curl") or not shutil.which(spec.shell)):
         return f"自动安装需要 curl 和 {spec.shell}，请先安装这些基础工具。"
     return ""
@@ -85,10 +136,12 @@ class AgentInstallerService:
 
     def _command_preview(self, spec: InstallerSpec) -> str:
         if spec.shell:
+            if is_windows() and spec.windows_source_url:
+                return f'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm \'{spec.windows_source_url}\' | iex"'
             return f"curl -fsSL {spec.source_url} | {spec.shell}"
-        target = shlex.quote(str(self.settings.workswarm_env))
-        python = shlex.quote(str(self.settings.workswarm_env / "bin" / "python"))
-        return f"{shlex.quote(sys.executable)} -m venv {target}\n{python} -m pip install workswarm"
+        target = _quote_path(str(self.settings.workswarm_env))
+        python = _quote_path(str(venv_python(self.settings.workswarm_env)))
+        return f"{_quote_path(sys.executable)} -m venv {target}\n{python} -m pip install workswarm"
 
     def snapshot(self) -> dict:
         detected = {row["backend"]: row for row in self.installations.list_installations()}
@@ -100,14 +153,19 @@ class AgentInstallerService:
             if installation and installation.get("executable"):
                 if spec.backend == "jiuwenswarm":
                     bin_dir = Path(installation["executable"]).parent
-                    login_command = f"{shlex.quote(str(bin_dir / 'jiuwenswarm-init'))} && {shlex.quote(str(bin_dir / 'jiuwenswarm-start'))}"
+                    ext = ".exe" if is_windows() else ""
+                    login_command = (
+                        f"{_quote_path(str(bin_dir / f'jiuwenswarm-init{ext}'))} && "
+                        f"{_quote_path(str(bin_dir / f'jiuwenswarm-start{ext}'))}"
+                    )
                 elif len(installation.get("argv_prefix", [])) == 1:
-                    login_command = shlex.quote(installation["executable"]) + (" login" if spec.backend in {"codex", "cursor"} else "")
+                    login_command = _quote_path(installation["executable"]) + (" login" if spec.backend in {"codex", "cursor"} else "")
+            source_url = spec.windows_source_url if (is_windows() and spec.windows_source_url) else spec.source_url
             rows.append({
                 "backend": spec.backend,
                 "display_name": spec.display_name,
                 "docs_url": spec.docs_url,
-                "source_url": spec.source_url,
+                "source_url": source_url,
                 "command": self._command_preview(spec),
                 "login_command": login_command,
                 "login_hint": spec.login_hint,
@@ -195,22 +253,29 @@ class AgentInstallerService:
                         cwd = Path(directory)
                         if spec.shell:
                             self._phase(job, "downloading", "下载官方安装脚本")
-                            script = cwd / "install.sh"
+                            win = is_windows()
+                            source_url = spec.windows_source_url if win else spec.source_url
+                            script = cwd / ("install.ps1" if win else "install.sh")
+                            curl = _curl_exe() or ("curl.exe" if win else "curl")
                             await self.runner([
-                                shutil.which("curl") or "curl", "--fail", "--silent", "--show-error", "--location",
+                                curl, "--fail", "--silent", "--show-error", "--location",
                                 "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20",
-                                "--max-time", "120", "--max-filesize", "2097152", "--output", str(script), spec.source_url,
+                                "--max-time", "120", "--max-filesize", "2097152", "--output", str(script), source_url,
                             ], cwd, emit)
                             if not script.is_file() or not 0 < script.stat().st_size <= 2097152:
                                 raise RuntimeError("没有下载到有效的安装脚本")
                             self._phase(job, "installing", "执行官方安装程序")
-                            await self.runner([shutil.which(spec.shell) or spec.shell, str(script)], cwd, emit)
+                            if win:
+                                ps = _powershell_exe() or "powershell.exe"
+                                await self.runner([ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)], cwd, emit)
+                            else:
+                                await self.runner([shutil.which(spec.shell) or spec.shell, str(script)], cwd, emit)
                         else:
                             self._phase(job, "installing", "在独立 Python 环境中安装 workswarm")
                             target = self.settings.workswarm_env
                             target.parent.mkdir(parents=True, exist_ok=True)
                             await self.runner([sys.executable, "-m", "venv", str(target)], cwd, emit)
-                            python = target / "bin" / "python"
+                            python = venv_python(target)
                             await self.runner([str(python), "-m", "pip", "install", "--no-input", "--disable-pip-version-check", "workswarm"], cwd, emit)
                     self._phase(job, "verifying", "重新检测 CLI")
                     row = await self.installations.scan_backend(spec.backend)
@@ -237,9 +302,10 @@ class AgentInstallerService:
         for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "KIMI_API_KEY",
                      "GEMINI_API_KEY", "GOOGLE_API_KEY", "CURSOR_API_KEY", "CODEX_THREAD_ID", "CODEX_SESSION_ID"):
             env.pop(name, None)
+        launch_argv = resolve_launch_argv(argv)
         process = await asyncio.create_subprocess_exec(
-            *argv, cwd=cwd, env=env, stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, start_new_session=True,
+            *launch_argv, cwd=cwd, env=env, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, **subprocess_group_kwargs(),
         )
         try:
             decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")

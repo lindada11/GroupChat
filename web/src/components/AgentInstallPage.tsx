@@ -95,7 +95,7 @@ export function AgentInstallPage({ onSettings, onCreate }: { onSettings: () => v
     <div className="agent-install-grid">
       {rows.map(item => <InstallerCard key={item.backend} item={item} pending={pending.includes(item.backend)} scanning={refreshing || !!snapshot?.scanning} onAction={action => void changeJob(item.backend, action)} />)}
     </div>
-    <p className="install-footnote">支持 macOS、Linux 和 WSL。安装完成后，按照对应 CLI 的提示完成登录或模型配置。</p>
+    <p className="install-footnote">支持 macOS、Linux 和 Windows（含 WSL）。安装完成后，按照对应 CLI 的提示完成登录或模型配置。</p>
   </section>;
 }
 

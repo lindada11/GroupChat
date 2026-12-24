@@ -17,10 +17,11 @@ import shlex
 import signal
 import tempfile
 from typing import Any
-from .processes import launch_environment
+from .processes import is_windows, launch_environment, resolve_launch_argv, split_command, subprocess_group_kwargs
 
 
 _SYSTEM_DIRS = (Path("/opt/homebrew/bin"), Path("/usr/local/bin"))
+_WINDOWS_EXTS = (".exe", ".cmd", ".bat", ".com")
 
 _BACKENDS = {
     "codex": ("Codex", ("codex",), r"\bcodex(?:[- ]cli)?\b"),
@@ -73,27 +74,74 @@ class InstallationRegistry:
 
     def _directories(self) -> list[Path]:
         paths = [*self.extra_dirs, *(Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p)]
-        paths.extend(_SYSTEM_DIRS)
-        paths.extend(self.home / name for name in (
-            ".local/bin", "bin", ".npm-global/bin", ".bun/bin", ".claude/local",
-            ".kimi-code/bin", ".kimi/bin", ".cursor/bin", ".cursor-agent/bin", ".pi/agent/bin", ".bin", "local/bin",
-        ))
+        if is_windows():
+            if appdata := os.environ.get("APPDATA"):
+                appdata_path = Path(appdata)
+                paths.append(appdata_path / "npm")
+                paths.extend(sorted((appdata_path / "Python").glob("Python*/Scripts"))[-8:])
+            if localappdata := os.environ.get("LOCALAPPDATA"):
+                local_path = Path(localappdata)
+                paths.extend([
+                    local_path / "agy" / "bin",
+                    local_path / "Microsoft" / "WinGet" / "Links",
+                    local_path / "Microsoft" / "WindowsApps",
+                    local_path / "Programs",
+                    local_path / "cursor-agent",
+                ])
+                paths.extend(sorted((local_path / "Programs" / "Python").glob("Python*/Scripts"))[-8:])
+            paths.extend(self.home / name for name in (
+                ".local/bin", "bin", ".claude/local", ".kimi-code/bin", ".kimi/bin",
+                ".cursor/bin", ".cursor-agent/bin", ".pi/agent/bin", ".bun/bin", ".cargo/bin", "scoop/shims",
+            ))
+        else:
+            paths.extend(_SYSTEM_DIRS)
+            paths.extend(self.home / name for name in (
+                ".local/bin", "bin", ".npm-global/bin", ".bun/bin", ".claude/local",
+                ".kimi-code/bin", ".kimi/bin", ".cursor/bin", ".cursor-agent/bin", ".pi/agent/bin", ".bin", "local/bin",
+            ))
+            # GUI launches often omit shell-managed Node installation directories.
+            paths.extend(sorted((self.home / ".nvm/versions/node").glob("*/bin"))[-32:])
         for variable, subdir in (("CODEX_INSTALL_DIR", ""), ("KIMI_INSTALL_DIR", "bin"), ("PI_CODING_AGENT_DIR", "bin")):
             if directory := os.environ.get(variable):
                 paths.append(Path(directory).expanduser() / subdir)
-        # GUI launches often omit shell-managed Node installation directories.
-        paths.extend(sorted((self.home / ".nvm/versions/node").glob("*/bin"))[-32:])
         return list(dict.fromkeys(paths))
+
+    @staticmethod
+    def _candidate_names(name: str) -> list[str]:
+        if not is_windows():
+            return [name]
+        suffix = Path(name).suffix.lower()
+        if suffix in _WINDOWS_EXTS:
+            return [name]
+        pathext = [ext.lower() for ext in os.environ.get("PATHEXT", ".EXE;.CMD;.BAT;.COM").split(os.pathsep) if ext]
+        exts = [ext for ext in _WINDOWS_EXTS if ext in pathext] or list(_WINDOWS_EXTS)
+        return [f"{name}{ext}" for ext in exts]
+
+    @staticmethod
+    def _is_runnable_file(candidate: Path) -> bool:
+        if not candidate.is_file():
+            return False
+        if is_windows():
+            return candidate.suffix.lower() in _WINDOWS_EXTS
+        return os.access(candidate, os.X_OK)
 
     def _executable(self, value: str) -> str | None:
         value = os.path.expanduser(value)
         if os.sep in value or (os.altsep and os.altsep in value):
-            candidate = Path(value).absolute()
-            return str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
+            base = Path(value).absolute()
+            if self._is_runnable_file(base):
+                return str(base)
+            if is_windows():
+                for name in self._candidate_names(base.name):
+                    alt = base.with_name(name)
+                    if self._is_runnable_file(alt):
+                        return str(alt)
+            return None
         for directory in self._directories():
-            candidate = directory / value
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate.absolute())
+            for candidate_name in self._candidate_names(value):
+                candidate = directory / candidate_name
+                if self._is_runnable_file(candidate):
+                    return str(candidate.absolute())
         return None
 
     def _candidates(self, backend: str) -> list[list[str]]:
@@ -109,12 +157,13 @@ class InstallationRegistry:
         seen = set()
         for directory in self._directories():
             for name in _BACKENDS[backend][1]:
-                candidate = directory / name
-                if candidate.is_file() and os.access(candidate, os.X_OK):
-                    resolved = str(candidate.resolve())
-                    if resolved not in seen:
-                        seen.add(resolved)
-                        found.append([str(candidate.absolute())])
+                for candidate_name in self._candidate_names(name):
+                    candidate = directory / candidate_name
+                    if self._is_runnable_file(candidate):
+                        resolved = str(candidate.resolve())
+                        if resolved not in seen:
+                            seen.add(resolved)
+                            found.append([str(candidate.absolute())])
         return found
 
     async def _probe(self, argv: list[str], flag: str) -> str:
@@ -122,10 +171,11 @@ class InstallationRegistry:
         # A temporary cwd prevents even poorly behaved probes writing into a repo.
         with tempfile.TemporaryDirectory(prefix="groupchat-cli-probe-") as directory:
             try:
+                launch_argv = resolve_launch_argv([*argv, flag])
                 process = await asyncio.create_subprocess_exec(
-                    *argv, flag, cwd=directory, stdin=asyncio.subprocess.DEVNULL,
+                    *launch_argv, cwd=directory, stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-                    start_new_session=True, env=launch_environment(argv),
+                    env=launch_environment(argv), **subprocess_group_kwargs(),
                 )
                 async def read_bounded():
                     output = bytearray()
@@ -203,7 +253,7 @@ class InstallationRegistry:
         if backend not in _BACKENDS:
             raise ValueError(f"Unsupported agent backend: {backend}")
         if command:
-            prefix = shlex.split(command) if isinstance(command, str) else list(command)
+            prefix = split_command(command) if isinstance(command, str) else list(command)
             if not prefix or not all(isinstance(arg, str) and arg for arg in prefix):
                 raise ValueError("Agent command must be a nonempty argv prefix")
             executable = self._executable(prefix[0])

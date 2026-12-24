@@ -17,7 +17,7 @@ import time
 from typing import Any, AsyncIterator
 
 from .permissions import ToolPermissions
-from .processes import launch_environment
+from .processes import launch_environment, resolve_launch_argv, subprocess_group_kwargs
 
 
 class AcpError(RuntimeError):
@@ -76,10 +76,11 @@ class AcpClient:
         if self.process is not None:
             return self.initialize_result
         try:
+            launch_argv = resolve_launch_argv(self.argv)
             self.process = await asyncio.create_subprocess_exec(
-                *self.argv, cwd=self.cwd, env=self.env,
+                *launch_argv, cwd=self.cwd, env=self.env,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, limit=1024 * 1024, start_new_session=True,
+                stderr=asyncio.subprocess.PIPE, limit=1024 * 1024, **subprocess_group_kwargs(),
             )
             self._reader = asyncio.create_task(self._read_loop(), name="acp-stdout")
             self._stderr_reader = asyncio.create_task(self._read_stderr(), name="acp-stderr")

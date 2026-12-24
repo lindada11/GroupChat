@@ -20,8 +20,15 @@ class BackendModelTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(models._cache.clear)
 
     def cli(self, name, body):
+        script_body = f"import sys\nopen({str(self.runs)!r}, 'a').write({name!r} + '\\n')\n{body}\n"
+        if sys.platform == "win32":
+            py_file = self.root / f"{name}_stub.py"
+            py_file.write_text(script_body, encoding="utf-8")
+            cmd_file = self.root / f"{name}.cmd"
+            cmd_file.write_text(f'@echo off\r\n"{sys.executable}" "{py_file}" %*\r\n', encoding="utf-8")
+            return SimpleNamespace(executable=str(cmd_file))
         path = self.root / name
-        path.write_text(f"#!{sys.executable}\nimport sys\nopen({str(self.runs)!r}, 'a').write({name!r} + '\\n')\n{body}\n")
+        path.write_text(f"#!{sys.executable}\n" + script_body, encoding="utf-8")
         path.chmod(0o755)
         return SimpleNamespace(executable=str(path))
 
