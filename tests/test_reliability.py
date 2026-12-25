@@ -971,6 +971,126 @@ class CoordinationAndRoutingTests(TemporaryWorkspace):
         # Coordinator must NOT be woken as a recent context reader when user explicitly @mentions another member.
         self.assertEqual(len(bridge._turns.get("alpha", [])), 0)
 
+    async def test_unmentioned_followup_after_coordinator_reply_routes_directly_to_coordinator(self):
+        from server.chat_service import post_channel_message
+        from server.config import HumanSpec
+        from server.team_bridge import StubDriver
+
+        class DirectCoordDriver(StubDriver):
+            async def dispatch(self, name, text, requester, bridge):
+                yield {"type": "text", "text": f"{name} 立即回复"}
+
+        roster = ChannelRoster("team", "测试群", self.root, [
+            HumanSpec("you", "You").to_member_spec(),
+            AgentSpec("alpha", "adapter", "Alpha").to_member_spec(),
+            AgentSpec("beta", "adapter", "Beta").to_member_spec(),
+        ], coordinator_name="alpha")
+        bridge = TeamBridge(roster, self.store, self.hub, channel_id="team", project_dir=self.root)
+        bridge.driver = DirectCoordDriver()
+        self.addAsyncCleanup(bridge.shutdown)
+        await bridge.startup()
+
+        class FakeRegistry:
+            def roster(self, cid):
+                return roster if cid == "team" else None
+
+            async def get_or_create_bridge(self, cid):
+                return bridge
+
+        # Seed: beta spoke earlier, then alpha (coordinator) replied most recently.
+        await bridge._post_agent_message("beta", "beta 之前发过一条")
+        await bridge._post_agent_message("alpha", "统筹者刚才的回复")
+        _, recipients = await post_channel_message(
+            FakeRegistry(), self.store, "team", author="you", text="再展开说说第二点",
+        )
+        self.assertEqual(recipients, ["alpha"])
+        while bridge._pending_tasks:
+            await asyncio.wait_for(asyncio.gather(*list(bridge._pending_tasks)), 2)
+        self.assertEqual(len(bridge._turns.get("alpha", [])), 1)
+        self.assertEqual(bridge._turns["alpha"][0].delivery, "primary")
+        self.assertEqual(len(bridge._turns.get("beta", [])), 0)
+
+    async def test_coordinator_multi_round_rework_and_final_report(self):
+        from server.team_bridge import StubDriver
+
+        worker_calls: list[str] = []
+        coord_calls: list[str] = []
+
+        class MultiRoundCoordDriver(StubDriver):
+            async def dispatch(self, name, text, requester, bridge):
+                if name == "worker":
+                    worker_calls.append(text)
+                    if len(worker_calls) == 1:
+                        yield {"type": "text", "text": "初版结果：改了代码，但还没跑压测"}
+                    else:
+                        yield {"type": "text", "text": "返工结果：压测通过，P99 下降 40%"}
+                    return
+                coord_calls.append(text)
+                if len(coord_calls) == 1:
+                    yield {"type": "text", "text": "@worker 优化查询并验证性能"}
+                elif len(coord_calls) == 2:
+                    # Round 1 review: incomplete -> coordinator decides to ask for rework!
+                    yield {"type": "text", "text": "@worker 缺少压测数据，请补充压测验证后再交"}
+                else:
+                    # Round 2 review: satisfied -> coordinator gives final answer to user!
+                    yield {"type": "text", "text": "最终答复：查询已优化且压测通过，P99 下降 40%。"}
+
+        roster = ChannelRoster("team", "协作群", self.root, [
+            AgentSpec("coord", "adapter", "Coord", role="架构师").to_member_spec(),
+            AgentSpec("worker", "adapter", "Worker", role="工程师").to_member_spec(),
+        ], coordinator_name="coord")
+        bridge = TeamBridge(roster, self.store, self.hub, channel_id="team", project_dir=self.root)
+        bridge.driver = MultiRoundCoordDriver()
+        self.addAsyncCleanup(bridge.shutdown)
+        await bridge.startup()
+
+        turn = await asyncio.wait_for(
+            bridge.dispatch_turn("coord", "请优化查询性能并给出压测数据", requester="you", message_id="m-mr", delivery="primary"),
+            2,
+        )
+        self.assertEqual(turn.status, "done")
+        self.assertEqual(len(worker_calls), 2)
+        self.assertIn("缺少压测数据", worker_calls[1])
+        self.assertEqual(len(coord_calls), 3)
+        self.assertIn("第 1 轮", coord_calls[1])
+        self.assertIn("最终答复", turn.reply)
+        self.assertNotIn("@worker", turn.reply)
+        self.assertEqual(len(turn.wakeups), 2)
+
+    async def test_coordinator_multi_round_respects_budget_and_forces_final_summary(self):
+        from server.team_bridge import StubDriver
+
+        worker_calls = 0
+
+        class AlwaysDelegateCoordDriver(StubDriver):
+            async def dispatch(self, name, text, requester, bridge):
+                nonlocal worker_calls
+                if name == "worker":
+                    worker_calls += 1
+                    yield {"type": "text", "text": f"worker 第 {worker_calls} 次产出"}
+                    return
+                if "无需再次派活" in text:
+                    yield {"type": "text", "text": "已达协作上限，汇总现有结果如下。"}
+                else:
+                    yield {"type": "text", "text": "@worker 请继续补充细节"}
+
+        roster = ChannelRoster("team", "协作群", self.root, [
+            AgentSpec("coord", "adapter", "Coord", role="架构师").to_member_spec(),
+            AgentSpec("worker", "adapter", "Worker", role="工程师").to_member_spec(),
+        ], coordinator_name="coord")
+        bridge = TeamBridge(roster, self.store, self.hub, channel_id="team", project_dir=self.root)
+        bridge.driver = AlwaysDelegateCoordDriver()
+        self.addAsyncCleanup(bridge.shutdown)
+        await bridge.startup()
+
+        turn = await asyncio.wait_for(
+            bridge.dispatch_turn("coord", "持续核查", requester="you", message_id="m-cap", delivery="primary"),
+            2,
+        )
+        self.assertEqual(turn.status, "done")
+        self.assertEqual(worker_calls, 2)  # Bounded by MAX_WAKEUPS_PER_MEMBER = 2
+        self.assertIn("汇总现有结果如下", turn.reply)
+
     async def test_coordinator_waits_for_queued_member_and_posts_final_summary(self):
         from server.team_bridge import StubDriver
 

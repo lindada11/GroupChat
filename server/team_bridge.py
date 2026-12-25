@@ -22,6 +22,7 @@ from .channel_storage import migrate_channel_group_dir
 from .ws_hub import Hub
 
 log = logging.getLogger("groupchat.bridge")
+MAX_COORDINATION_ROUNDS = 3
 
 @dataclass
 class TurnRecord:
@@ -169,6 +170,7 @@ class TeamBridge:
             )
         # pending notice-change proposals from agents (awaiting user approval)
         self._notice_proposals: list[dict] = []
+        self._coordination_continuations: dict[str, asyncio.Task] = {}
 
     # ---------- lifecycle ----------
     async def startup(self) -> None:
@@ -438,6 +440,7 @@ class TeamBridge:
         wake_chain: WakeChain | None = None,
         queued_turn: TurnRecord | None = None,
         delivery: str = "direct", summary_results: list[str] | None = None,
+        coordination_round: int = 0,
     ) -> TurnRecord | None:
         """Serialize each member's turns, keeping it active through final persistence."""
         if self._resetting:
@@ -455,6 +458,7 @@ class TeamBridge:
                         wake_chain=wake_chain or WakeChain({member_name}),
                         queued_turn=queued_turn,
                         delivery=delivery, summary_results=summary_results,
+                        coordination_round=coordination_round,
                     )
                 except asyncio.CancelledError:
                     turn = self._active_turns.get(member_name)
@@ -543,16 +547,24 @@ class TeamBridge:
 
     async def _task_events(
         self, turn: TurnRecord, prompt: str, wake_chain: WakeChain, *, proactive: bool,
+        coordination_round: int = 0,
     ) -> AsyncIterator[dict]:
         names = [
             member.name for member in self.roster.agent_members
             if member.name != turn.member and wake_chain.can_claim(member.name)
         ]
-        can_assign = not proactive and turn.delivery not in {"context", "context_fallback", "summary"}
+        coordinating = turn.member == self.roster.coordinator_name
+        can_assign = (
+            not proactive
+            and turn.delivery not in {"context", "context_fallback"}
+            and (
+                turn.delivery != "summary"
+                or (coordinating and coordination_round < MAX_COORDINATION_ROUNDS)
+            )
+        )
         auto_wakeup = self.agent_wakeup_enabled and can_assign
         can_delegate = can_assign and bool(names) and (auto_wakeup or turn.allow_delegation)
-        coordinating = turn.member == self.roster.coordinator_name
-        if can_delegate:
+        if can_delegate and turn.delivery != "summary":
             prompt += (
                 "\n\n【本轮团队协作】可唤醒的同频道成员：" + "、".join(f"@{name}" for name in names)
                 + "\n任务需要其他人的职责时，先委派给相应成员，再根据返回结果汇报。每次最多委派三个明确任务。"
@@ -566,7 +578,7 @@ class TeamBridge:
                     "\n你是统筹者，先分析用户问题和成员名册中的角色、能力背景与职责。简单问题直接回答；需协作时，"
                     "挑选最合适的成员，将任务拆成边界清楚、可独立执行的子任务，标明目标、所需资料、交付物和验收标准。"
                     "并行安排互不冲突的工作；对共享文件或代码明确责任，避免重复分工。提交任务后等待实际执行结果，"
-                    "核对不同成员的结论、补足必要信息，再向用户汇报整体答案、完成情况、验证和未解决的问题。"
+                    "核对不同成员的结论：如果存在遗漏、错误或需要补充验证，可自主继续追问或要求返工；确认达标后直接向用户输出最终汇报。"
                 )
         collected: list[str] = []
         async for event in self.driver.dispatch(turn.member, prompt, turn.requester, self):
@@ -583,70 +595,119 @@ class TeamBridge:
                 yield event
         if not can_delegate or turn.status in {"error", "cancelled"} or not (self.agent_wakeup_enabled or turn.allow_delegation):
             return
-        message = "".join(collected)
-        try:
-            requests = parse_handoffs(message, allow_mentions=auto_wakeup and self.agent_wakeup_enabled)
-        except ValueError as error:
-            yield {"type": "error", "error": str(error)}
-            return
-        if not requests:
-            return
-        eligible = {member.name for member in self.roster.agent_members} - {turn.member}
-        seen_in_reply: set[str] = set()
-        waiting: dict[str, asyncio.Task] = {}
-        handoffs: list[dict] = []
-        results: list[str] = []
-        has_queued = False
-        for name, task in requests:
-            if len(handoffs) >= MAX_HANDOFFS_PER_REPLY:
-                break
-            if name not in eligible or name in seen_in_reply:
-                continue
-            seen_in_reply.add(name)
-            if not wake_chain.claim(name):
-                results.append(wake_chain.skip_reason(name))
-                continue
-            lock = self._member_locks.get(name)
-            queued = bool(self._scheduled_members.get(name) or (lock and lock.locked()))
-            has_queued = has_queued or queued
-            child = self.schedule_turn(
-                name, task[:8000], requester=turn.member, message_id=turn.message_id,
-                parent_turn_id=turn.turn_id,
-                wake_chain=wake_chain.for_child(name, waiting=coordinating or not queued),
+        all_results: list[str] = list(turn.summary_results)
+        round_num = coordination_round
+        current_message = "".join(collected)
+        while True:
+            try:
+                requests = parse_handoffs(current_message, allow_mentions=auto_wakeup and self.agent_wakeup_enabled)
+            except ValueError as error:
+                yield {"type": "error", "error": str(error)}
+                return
+            if not requests:
+                return
+            eligible = {member.name for member in self.roster.agent_members} - {turn.member}
+            seen_in_reply: set[str] = set()
+            waiting: dict[str, asyncio.Task] = {}
+            handoffs: list[dict] = []
+            round_results: list[str] = []
+            has_queued = False
+            for name, task in requests:
+                if len(handoffs) >= MAX_HANDOFFS_PER_REPLY:
+                    break
+                if name not in eligible or name in seen_in_reply:
+                    continue
+                seen_in_reply.add(name)
+                if not wake_chain.claim(name):
+                    round_results.append(wake_chain.skip_reason(name))
+                    continue
+                lock = self._member_locks.get(name)
+                queued = bool(self._scheduled_members.get(name) or (lock and lock.locked()))
+                has_queued = has_queued or queued
+                child = self.schedule_turn(
+                    name, task[:8000], requester=turn.member, message_id=turn.message_id,
+                    parent_turn_id=turn.turn_id,
+                    wake_chain=wake_chain.for_child(name, waiting=coordinating or not queued),
+                )
+                handoffs.append({"member": name, "status": "queued" if queued else "dispatched"})
+                if queued and not coordinating:
+                    round_results.append(f"@{name} 已排队，将在当前任务后处理。")
+                else:
+                    waiting[name] = child
+            if not handoffs:
+                if round_results:
+                    yield {"type": "wakeup_skipped", "text": round_results[0]}
+                if round_num > coordination_round:
+                    all_results.extend(round_results)
+                    yield {"type": "reply_retry", "text": "已达到协作上限，正在汇总最终答复"}
+                    final_prompt = self._coordination_report_prompt(
+                        turn, all_results, _visible_draft(current_message).strip(),
+                    )
+                    final_chunks: list[str] = []
+                    async for event in self.driver.dispatch(turn.member, final_prompt, turn.requester, self):
+                        if event.get("type") == "text" and str(event.get("text") or "").strip():
+                            final_chunks.append(event["text"])
+                        yield event
+                    if _is_no_action("".join(final_chunks)) and turn.status != "cancelled":
+                        yield {"type": "follow_up_fallback", "results": list(all_results)}
+                return
+            round_num += 1
+            targets = "、".join(f'@{item["member"]}' for item in handoffs)
+            round_label = f"（第 {round_num} 轮）" if round_num > 1 else ""
+            yield {"type": "delegating", "text": f"已派给 {targets}{round_label}", "wakeups": handoffs}
+            notes = _visible_draft(current_message).strip()
+            if coordinating and has_queued:
+                # Release the coordinator's member lock while queued teammates
+                # finish earlier work. A separate summary turn waits for actual
+                # results, avoiding cross-task lock cycles and premature reports.
+                continuation = asyncio.create_task(
+                    self._complete_coordination(
+                        turn, waiting, all_results + round_results, notes,
+                        wake_chain=wake_chain, round_num=round_num,
+                        auto_wakeup=auto_wakeup,
+                    ),
+                    name=f"coordination-summary-{turn.turn_id}-r{round_num}",
+                )
+                self._coordination_continuations[turn.turn_id] = continuation
+                self._pending_tasks.add(continuation)
+                continuation.add_done_callback(lambda done, tid=turn.turn_id: (
+                    self._pending_tasks.discard(done),
+                    self._coordination_continuations.pop(tid, None) if self._coordination_continuations.get(tid) is done else None,
+                ))
+                yield {"type": "coordination_pending", "text": f"已安排 {targets}{round_label}，等待各成员完成子任务后汇总给你。"}
+                return
+            if waiting:
+                round_results.extend(await self._completed_child_results(waiting))
+            all_results.extend(round_results)
+            claimable = [
+                member.name for member in self.roster.agent_members
+                if member.name != turn.member and wake_chain.can_claim(member.name)
+            ]
+            can_continue = (
+                coordinating
+                and round_num < MAX_COORDINATION_ROUNDS
+                and bool(claimable)
+                and turn.status not in {"error", "cancelled"}
             )
-            handoffs.append({"member": name, "status": "queued" if queued else "dispatched"})
-            if queued and not coordinating:
-                results.append(f"@{name} 已排队，将在当前任务后处理。")
-            else:
-                waiting[name] = child
-        if not handoffs:
-            if results:
-                yield {"type": "wakeup_skipped", "text": results[0]}
-            return
-        targets = "、".join(f'@{item["member"]}' for item in handoffs)
-        yield {"type": "delegating", "text": f"已派给 {targets}", "wakeups": handoffs}
-        if coordinating and has_queued:
-            # Release the coordinator's member lock while queued teammates
-            # finish earlier work. A separate summary turn waits for actual
-            # results, avoiding cross-task lock cycles and premature reports.
-            continuation = asyncio.create_task(
-                self._complete_coordination(turn, waiting, results, _visible_draft(message).strip()),
-                name=f"coordination-summary-{turn.turn_id}",
+            follow_up = self._coordination_report_prompt(
+                turn, all_results, notes,
+                claimable=claimable if can_continue else None,
+                round_num=round_num,
+                max_rounds=MAX_COORDINATION_ROUNDS,
+                auto_wakeup=auto_wakeup,
             )
-            self._pending_tasks.add(continuation)
-            continuation.add_done_callback(self._pending_tasks.discard)
-            yield {"type": "coordination_pending", "text": f"已安排 {targets}，等待各成员完成子任务后汇总给你。"}
-            return
-        if waiting:
-            results.extend(await self._completed_child_results(waiting))
-        follow_up = self._coordination_report_prompt(turn, results, _visible_draft(message).strip())
-        follow_up_text = []
-        async for event in self.driver.dispatch(turn.member, follow_up, turn.requester, self):
-            if event.get("type") == "text" and str(event.get("text") or "").strip():
-                follow_up_text.append(event["text"])
-            yield event
-        if _is_no_action("".join(follow_up_text)) and turn.status != "cancelled":
-            yield {"type": "follow_up_fallback", "results": list(results)}
+            follow_up_chunks: list[str] = []
+            async for event in self.driver.dispatch(turn.member, follow_up, turn.requester, self):
+                if event.get("type") == "text":
+                    follow_up_chunks.append(event["text"])
+                yield event
+            follow_up_text = "".join(follow_up_chunks)
+            if _is_no_action(follow_up_text) and turn.status != "cancelled":
+                yield {"type": "follow_up_fallback", "results": list(all_results)}
+                return
+            if not can_continue or turn.status in {"error", "cancelled"}:
+                return
+            current_message = follow_up_text
 
     @staticmethod
     async def _completed_child_results(children: dict[str, asyncio.Task]) -> list[str]:
@@ -658,28 +719,91 @@ class TeamBridge:
         ]
 
     @staticmethod
-    def _coordination_report_prompt(turn: TurnRecord, results: list[str], notes: str) -> str:
-        prompt = (
-            f"原始任务：{turn.prompt}\n以下是本次派活结果，请据实向用户汇报。"
-            "结合原问题整合各成员的实际结论，核对分歧、证据和验收标准，先给明确答案，再说明完成内容、验证结果与尚未解决的问题。"
-            "本轮汇报无需再次派活，请直接输出文字汇总；如果缺少或失败的子任务，请清楚说明。\n\n"
-            + "\n\n".join(results or ["未找到可派发的有效子任务。"])[:18000]
-        )
+    def _coordination_report_prompt(
+        turn: TurnRecord,
+        results: list[str],
+        notes: str,
+        *,
+        claimable: list[str] | None = None,
+        round_num: int = 1,
+        max_rounds: int = MAX_COORDINATION_ROUNDS,
+        auto_wakeup: bool = True,
+    ) -> str:
+        if claimable:
+            remaining_rounds = max(1, max_rounds - round_num)
+            delegate_hint = (
+                "把「@成员ID 具体追问或返工要求」单独写一行"
+                if auto_wakeup else
+                '用独立的 [DELEGATE][{"member":"成员ID","task":"具体追问或返工要求"}][/DELEGATE] 提交'
+            )
+            prompt = (
+                f"原始任务：{turn.prompt}\n以下是本次派活结果（第 {round_num} 轮），请结合原问题与验收标准核对各成员的实际结论：\n"
+                "- 如果结果已经完整准确、可以直接回答用户：请直接输出面向用户的最终汇总（先给明确答案，再说明完成内容、验证结果与尚未解决的问题），不要单独起行 @成员。\n"
+                f"- 如果发现遗漏、错误、分歧，或需要继续追问、返工、补充核查：请{delegate_hint}发起下一轮协作"
+                f"（当前可继续唤醒：{'、'.join(f'@{name}' for name in claimable)}；还剩 {remaining_rounds} 轮协作机会），系统会自动等待结果并再次回传给你。\n\n"
+                + "\n\n".join(results or ["未找到可派发的有效子任务。"])[:18000]
+            )
+        else:
+            prompt = (
+                f"原始任务：{turn.prompt}\n以下是本次派活结果，请据实向用户汇报。"
+                "结合原问题整合各成员的实际结论，核对分歧、证据和验收标准，先给明确答案，再说明完成内容、验证结果与尚未解决的问题。"
+                "本轮汇报无需再次派活，请直接输出文字汇总；如果缺少或失败的子任务，请清楚说明。\n\n"
+                + "\n\n".join(results or ["未找到可派发的有效子任务。"])[:18000]
+            )
         if notes:
             prompt += f"\n\n你的前一轮分析及分工：\n{notes}"
         return prompt
 
-    async def _complete_coordination(self, turn: TurnRecord, children: dict[str, asyncio.Task], results: list[str], notes: str) -> None:
+    async def _complete_coordination(
+        self,
+        turn: TurnRecord,
+        children: dict[str, asyncio.Task],
+        results: list[str],
+        notes: str,
+        *,
+        wake_chain: WakeChain | None = None,
+        round_num: int = 1,
+        auto_wakeup: bool = True,
+    ) -> None:
         try:
             results.extend(await self._completed_child_results(children))
             if turn.status == "cancelled":
                 return
+            chain = wake_chain or WakeChain({turn.member})
+            claimable = [
+                member.name for member in self.roster.agent_members
+                if member.name != turn.member and chain.can_claim(member.name)
+            ]
+            can_continue = (
+                turn.member == self.roster.coordinator_name
+                and round_num < MAX_COORDINATION_ROUNDS
+                and bool(claimable)
+                and (auto_wakeup or turn.allow_delegation)
+            )
             report = await self.schedule_turn(
-                turn.member, self._coordination_report_prompt(turn, results, notes), requester=turn.requester,
-                message_id=turn.message_id, parent_turn_id=turn.turn_id, delivery="summary", summary_results=results,
+                turn.member,
+                self._coordination_report_prompt(
+                    turn, results, notes,
+                    claimable=claimable if can_continue else None,
+                    round_num=round_num,
+                    max_rounds=MAX_COORDINATION_ROUNDS,
+                    auto_wakeup=auto_wakeup,
+                ),
+                requester=turn.requester,
+                message_id=turn.message_id,
+                parent_turn_id=turn.turn_id,
+                allow_delegation=turn.allow_delegation,
+                wake_chain=chain,
+                delivery="summary",
+                summary_results=results,
+                coordination_round=round_num,
             )
             if report is None:
                 raise RuntimeError("未能启动统筹汇报")
+            if report.status == "delegated":
+                nested = self._coordination_continuations.get(report.turn_id)
+                if nested is not None:
+                    await nested
             turn.status = report.status
             turn.detail = "已收齐子任务结果并汇报" if report.status == "done" else report.detail
             turn.reply = report.reply
@@ -762,6 +886,7 @@ class TeamBridge:
         wake_chain: WakeChain,
         queued_turn: TurnRecord | None = None,
         delivery: str = "direct", summary_results: list[str] | None = None,
+        coordination_round: int = 0,
     ) -> TurnRecord:
         """Send ``text`` to the named agent member and stream its reply as chat.
 
@@ -839,7 +964,9 @@ class TeamBridge:
         files_dir = self._group_dir / "files"
         files_before = _scan_group_files(files_dir)
         try:
-            async for ev in self._task_events(turn, prompt, wake_chain, proactive=proactive):
+            async for ev in self._task_events(
+                turn, prompt, wake_chain, proactive=proactive, coordination_round=coordination_round,
+            ):
                 etype = ev.get("type")
                 if etype == "input_request":
                     turn.status = "waiting"
@@ -892,7 +1019,7 @@ class TeamBridge:
                 elif etype == "delegating":
                     reply_chunks.clear()
                     turn.draft = ""
-                    turn.wakeups = list(ev["wakeups"])
+                    turn.wakeups = [*turn.wakeups, *ev["wakeups"]]
                     turn.detail = str(ev["text"])
                 elif etype == "reply_retry":
                     reply_chunks.clear()

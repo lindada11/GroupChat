@@ -58,7 +58,7 @@ export function RunCard({ run, channelId, onTrace, onMessage, summary = false, r
     </div>
     {!run.proactive && (summary || run.parent_turn_id) && <p className="run-inline-prompt">{run.prompt}</p>}
     {run.wakeups?.length ? <div className="run-wakeup-list" aria-label="派发结果">
-      {run.wakeups.map(wakeup => <span key={wakeup.member} className="mention-chip">
+      {run.wakeups.map((wakeup, index) => <span key={`${wakeup.member}-${index}`} className="mention-chip">
         {wakeup.status === "queued" ? "已排队" : "已唤醒"} @{wakeup.member}
       </span>)}
     </div> : null}

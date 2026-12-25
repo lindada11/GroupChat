@@ -62,7 +62,13 @@ async def post_channel_message(
     quote_list = list(quotes or [])
     async with store.conversation_lock(channel_id):
         prior = await store.load_history(channel_id, RECENT_REPLY_INTERVAL) if agent_names and not explicit else []
-        prior_readers = [
+        latest_agent = next(
+            (item["author"] for item in reversed(prior)
+             if item["author_kind"] == "external_cli" and item["author"] in agent_names),
+            "",
+        )
+        coordinator_was_last = bool(not explicit and coordinator and latest_agent == coordinator)
+        prior_readers = [] if coordinator_was_last else [
             item["author"] for item in prior
             if item["author_kind"] == "external_cli" and item["author"] in agent_names and item["author"] != coordinator
         ]
@@ -80,7 +86,7 @@ async def post_channel_message(
         )
         recent = await store.append_message(msg, recent_limit=RECENT_REPLY_INTERVAL if agent_names else 0)
         excluded = set(explicit) | ({coordinator} if coordinator else set())
-        readers = list(dict.fromkeys(
+        readers = [] if coordinator_was_last else list(dict.fromkeys(
             item["author"] for item in recent
             if item["author_kind"] == "external_cli" and item["author"] in agent_names and item["author"] not in excluded
         ))
