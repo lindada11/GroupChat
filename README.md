@@ -73,6 +73,23 @@
 
 ---
 
+### 桌面客户端（macOS / Windows / Linux）
+
+除了命令行版本，GroupChat 还提供基于 **Tauri v2 + 内置独立后端**的跨平台桌面应用（无需单独安装 Python 或打开终端，双击即可使用）：
+
+- **直接下载安装包**：前往 [GitHub Releases](https://github.com/lindada11/GroupChat/releases) 下载对应平台的 `.dmg`（macOS）、`.exe` / `.msi`（Windows）或 `.AppImage` / `.deb`（Linux）。
+- **本地自行构建桌面安装包**（需 Rust、Node.js 与 Python 3.11–3.13）：
+
+```bash
+python3 scripts/build-backend-sidecar.py
+npm ci --prefix desktop
+npm run build --prefix desktop
+```
+
+构建产物位于 `desktop/src-tauri/target/release/bundle/`（macOS 会生成 `GroupChat.app` 与 `.dmg` 安装包）。
+
+---
+
 ## 快速开始 / Quick Start
 
 环境要求：**Python 3.11–3.13**，原生支持 **macOS、Linux 与 Windows（含 WSL）**。内置已构建的前端静态资源，日常使用**无需安装 Node.js**。

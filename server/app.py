@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import os
 import shutil
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -207,11 +208,14 @@ def create_app() -> FastAPI:
 
     app.include_router(routes_ws.router)
 
-    # serve the built frontend if present
-    web_dist = Path(__file__).resolve().parent / "static"
-    if not (web_dist / "index.html").is_file():
-        # Retain compatibility with earlier source-checkout frontend builds.
-        web_dist = Path(__file__).resolve().parent.parent / "web" / "dist"
+    # serve the built frontend if present (supports PyInstaller frozen bundles too)
+    meipass = getattr(sys, "_MEIPASS", None)
+    candidates = [Path(__file__).resolve().parent / "static"]
+    if meipass:
+        candidates.insert(0, Path(meipass) / "server" / "static")
+    # Retain compatibility with earlier source-checkout frontend builds.
+    candidates.append(Path(__file__).resolve().parent.parent / "web" / "dist")
+    web_dist = next((p for p in candidates if (p / "index.html").is_file()), candidates[0])
     if (web_dist / "index.html").is_file():
         app.mount("/", StaticFiles(directory=web_dist, html=True), name="web")
 

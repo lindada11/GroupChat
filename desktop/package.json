@@ -1,0 +1,14 @@
+{
+  "name": "groupchat-desktop",
+  "private": true,
+  "version": "0.2.0",
+  "scripts": {
+    "build:sidecar": "python3 ../scripts/build-backend-sidecar.py",
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0"
+  }
+}

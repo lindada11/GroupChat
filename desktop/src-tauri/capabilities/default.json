@@ -1,0 +1,9 @@
+{
+  "$schema": "https://gen.tauri.app/capabilities/default",
+  "identifier": "default",
+  "description": "Default capability for GroupChat desktop window",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}

@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GroupChat</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --fg: #0d0d0d;
+      --muted: #6e6e77;
+      --line: rgba(13, 13, 13, 0.12);
+      --err: #d9383a;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #212121;
+        --fg: #ececec;
+        --muted: #9b9ba3;
+        --line: rgba(255, 255, 255, 0.14);
+        --err: #f87171;
+      }
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      height: 100vh;
+      display: grid;
+      place-items: center;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Segoe UI", sans-serif;
+      user-select: none;
+    }
+    .box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+      max-width: 460px;
+      padding: 28px;
+      text-align: center;
+    }
+    .logo {
+      width: 48px;
+      height: 48px;
+      display: grid;
+      place-items: center;
+      border-radius: 13px;
+      border: 1px solid var(--line);
+    }
+    h1 { font-size: 18px; font-weight: 650; letter-spacing: -0.02em; }
+    .status {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .spinner {
+      width: 14px;
+      height: 14px;
+      border: 2px solid var(--line);
+      border-top-color: var(--fg);
+      border-radius: 50%;
+      animation: spin 0.75s linear infinite;
+    }
+    .error {
+      display: none;
+      margin-top: 8px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px solid color-mix(in srgb, var(--err) 40%, var(--line));
+      color: var(--err);
+      font-size: 12.5px;
+      line-height: 1.55;
+      text-align: left;
+      white-space: pre-wrap;
+      word-break: break-word;
+      user-select: text;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <div class="logo">
+      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 16 9 5 9-5"/>
+      </svg>
+    </div>
+    <h1>GroupChat</h1>
+    <div class="status" id="status"><span class="spinner"></span><span>正在启动本地 Agent 工作区…</span></div>
+    <div class="error" id="error"></div>
+  </div>
+  <script>
+    window.__groupchatBootError = function (msg) {
+      var st = document.getElementById("status");
+      var er = document.getElementById("error");
+      if (st) st.style.display = "none";
+      if (er) { er.textContent = String(msg || "后端启动失败"); er.style.display = "block"; }
+    };
+  </script>
+</body>
+</html>

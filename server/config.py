@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -523,6 +524,9 @@ def _expand_env(value: Any) -> Any:
 
 
 def default_config_path() -> Path:
+    # Frozen desktop builds always use the user's application home (~/.groupchat).
+    if getattr(sys, "frozen", False):
+        return application_home() / "config" / "members.yaml"
     # Existing source checkouts may already contain a private roster. An
     # explicit application home always selects an independent workspace.
     checkout = Path(__file__).resolve().parent.parent

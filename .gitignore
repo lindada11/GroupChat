@@ -25,6 +25,9 @@ build/
 # production bundle shipped with the Python distribution.
 node_modules/
 /web/dist/
+/desktop/src-tauri/target/
+/desktop/src-tauri/binaries/
+/desktop/src-tauri/gen/
 
 # Local planning and screenshots
 .superpowers/
