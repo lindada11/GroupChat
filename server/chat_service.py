@@ -68,11 +68,8 @@ async def post_channel_message(
             "",
         )
         coordinator_was_last = bool(not explicit and coordinator and latest_agent == coordinator)
-        prior_readers = [] if coordinator_was_last else [
-            item["author"] for item in prior
-            if item["author_kind"] == "external_cli" and item["author"] in agent_names and item["author"] != coordinator
-        ]
-        deferred_primary = bool(primary and prior_readers)
+        deferred_reader = latest_agent if (not explicit and latest_agent and latest_agent != coordinator) else ""
+        deferred_primary = bool(primary and deferred_reader)
         initial_recipients = explicit or ([primary] if primary and not deferred_primary else [])
         msg = Message(
             id=message_id or uuid.uuid4().hex[:16],
@@ -86,10 +83,18 @@ async def post_channel_message(
         )
         recent = await store.append_message(msg, recent_limit=RECENT_REPLY_INTERVAL if agent_names else 0)
         excluded = set(explicit) | ({coordinator} if coordinator else set())
-        readers = [] if coordinator_was_last else list(dict.fromkeys(
-            item["author"] for item in recent
-            if item["author_kind"] == "external_cli" and item["author"] in agent_names and item["author"] not in excluded
-        ))
+        if explicit:
+            readers = list(dict.fromkeys(
+                item["author"] for item in recent
+                if item["author_kind"] == "external_cli" and item["author"] in agent_names and item["author"] not in excluded
+            ))
+        else:
+            recent_latest = next(
+                (item["author"] for item in reversed(recent)
+                 if item["author_kind"] == "external_cli" and item["author"] in agent_names),
+                "",
+            )
+            readers = [recent_latest] if (recent_latest and recent_latest not in excluded and not coordinator_was_last) else []
         use_deferred_primary = bool(not explicit and primary and readers)
         recipients = explicit or ([primary] if primary and not use_deferred_primary else [])
         bridge = await registry.get_or_create_bridge(channel_id) if recipients or readers or primary else None

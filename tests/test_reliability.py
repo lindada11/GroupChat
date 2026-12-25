@@ -1010,6 +1010,47 @@ class CoordinationAndRoutingTests(TemporaryWorkspace):
         self.assertEqual(bridge._turns["alpha"][0].delivery, "primary")
         self.assertEqual(len(bridge._turns.get("beta", [])), 0)
 
+    async def test_unmentioned_followup_only_dispatches_last_agent_speaker(self):
+        from server.chat_service import post_channel_message
+        from server.config import HumanSpec
+        from server.team_bridge import StubDriver
+
+        class SingleReplyDriver(StubDriver):
+            async def dispatch(self, name, text, requester, bridge):
+                yield {"type": "text", "text": f"{name} 回复"}
+
+        roster = ChannelRoster("team", "测试群", self.root, [
+            HumanSpec("you", "You").to_member_spec(),
+            AgentSpec("alpha", "adapter", "Alpha").to_member_spec(),
+            AgentSpec("beta", "adapter", "Beta").to_member_spec(),
+            AgentSpec("gamma", "adapter", "Gamma").to_member_spec(),
+        ], coordinator_name="alpha")
+        bridge = TeamBridge(roster, self.store, self.hub, channel_id="team", project_dir=self.root)
+        bridge.driver = SingleReplyDriver()
+        self.addAsyncCleanup(bridge.shutdown)
+        await bridge.startup()
+
+        class FakeRegistry:
+            def roster(self, cid):
+                return roster if cid == "team" else None
+
+            async def get_or_create_bridge(self, cid):
+                return bridge
+
+        # Seed: beta replied earlier, then gamma replied most recently (both within 3 intervals).
+        await bridge._post_agent_message("beta", "beta 的看法")
+        await bridge._post_agent_message("gamma", "gamma 的最新回复")
+        await post_channel_message(
+            FakeRegistry(), self.store, "team", author="you", text="那你觉得还有必要保留吗？",
+        )
+        while bridge._pending_tasks:
+            await asyncio.wait_for(asyncio.gather(*list(bridge._pending_tasks)), 2)
+        # Only the last speaker (gamma) should be dispatched; neither beta nor coordinator alpha runs.
+        self.assertEqual(len(bridge._turns.get("gamma", [])), 1)
+        self.assertEqual(bridge._turns["gamma"][0].delivery, "context_fallback")
+        self.assertEqual(len(bridge._turns.get("beta", [])), 0)
+        self.assertEqual(len(bridge._turns.get("alpha", [])), 0)
+
     async def test_coordinator_multi_round_rework_and_final_report(self):
         from server.team_bridge import StubDriver
 
