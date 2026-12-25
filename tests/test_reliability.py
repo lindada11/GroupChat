@@ -841,6 +841,97 @@ class CoordinationAndRoutingTests(TemporaryWorkspace):
             await asyncio.wait_for(asyncio.gather(*list(bridge._pending_tasks)), 2)
         self.assertEqual(len(bridge._turns.get("gamma", [])), gamma_count_before)
 
+    async def test_unmentioned_followup_skips_coordinator_when_recent_member_replies(self):
+        from server.chat_service import post_channel_message
+        from server.config import HumanSpec
+        from server.team_bridge import StubDriver
+
+        class FollowupReplyDriver(StubDriver):
+            async def dispatch(self, name, text, requester, bridge):
+                if name == "beta":
+                    yield {"type": "text", "text": "beta 接着回答：写入会有轻微开销"}
+                    return
+                yield {"type": "text", "text": f"{name} 回复"}
+
+        roster = ChannelRoster("team", "测试群", self.root, [
+            HumanSpec("you", "You").to_member_spec(),
+            AgentSpec("alpha", "adapter", "Alpha").to_member_spec(),
+            AgentSpec("beta", "adapter", "Beta").to_member_spec(),
+        ], coordinator_name="alpha")
+        bridge = TeamBridge(roster, self.store, self.hub, channel_id="team", project_dir=self.root)
+        bridge.driver = FollowupReplyDriver()
+        self.addAsyncCleanup(bridge.shutdown)
+        await bridge.startup()
+
+        class FakeRegistry:
+            def roster(self, cid):
+                return roster if cid == "team" else None
+
+            async def get_or_create_bridge(self, cid):
+                return bridge
+
+        await bridge._post_agent_message("beta", "我刚分析了索引方案")
+        _, recipients = await post_channel_message(
+            FakeRegistry(), self.store, "team", author="you", text="这个索引会影响写入吗？",
+        )
+        self.assertEqual(recipients, [])
+        while bridge._pending_tasks:
+            await asyncio.wait_for(asyncio.gather(*list(bridge._pending_tasks)), 2)
+        beta_turns = bridge._turns.get("beta", [])
+        self.assertEqual(len(beta_turns), 1)
+        self.assertEqual(beta_turns[0].delivery, "context_fallback")
+        self.assertEqual(beta_turns[0].status, "done")
+        self.assertTrue(beta_turns[0].reply_id)
+        # Coordinator should NOT be invoked since a recent member replied.
+        self.assertEqual(len(bridge._turns.get("alpha", [])), 0)
+
+    async def test_unmentioned_followup_falls_back_to_coordinator_when_recent_members_stay_silent(self):
+        from server.chat_service import post_channel_message
+        from server.config import HumanSpec
+        from server.team_bridge import StubDriver
+
+        class SilentReaderDriver(StubDriver):
+            async def dispatch(self, name, text, requester, bridge):
+                if name == "beta":
+                    yield {"type": "text", "text": "[NO_ACTION]"}
+                    return
+                yield {"type": "text", "text": "alpha 统筹接手回复：我来帮你安排"}
+
+        roster = ChannelRoster("team", "测试群", self.root, [
+            HumanSpec("you", "You").to_member_spec(),
+            AgentSpec("alpha", "adapter", "Alpha").to_member_spec(),
+            AgentSpec("beta", "adapter", "Beta").to_member_spec(),
+        ], coordinator_name="alpha")
+        bridge = TeamBridge(roster, self.store, self.hub, channel_id="team", project_dir=self.root)
+        bridge.driver = SilentReaderDriver()
+        self.addAsyncCleanup(bridge.shutdown)
+        await bridge.startup()
+
+        class FakeRegistry:
+            def roster(self, cid):
+                return roster if cid == "team" else None
+
+            async def get_or_create_bridge(self, cid):
+                return bridge
+
+        await bridge._post_agent_message("beta", "我刚检查完前端样式")
+        await post_channel_message(
+            FakeRegistry(), self.store, "team", author="you", text="帮我规划下后端发版流程",
+        )
+        while bridge._pending_tasks:
+            await asyncio.wait_for(asyncio.gather(*list(bridge._pending_tasks)), 2)
+        beta_turns = bridge._turns.get("beta", [])
+        self.assertEqual(len(beta_turns), 1)
+        self.assertEqual(beta_turns[0].delivery, "context_fallback")
+        self.assertEqual(beta_turns[0].status, "skipped")
+        self.assertEqual(beta_turns[0].reply_id, "")
+        alpha_turns = bridge._turns.get("alpha", [])
+        self.assertEqual(len(alpha_turns), 1)
+        self.assertEqual(alpha_turns[0].delivery, "primary")
+        self.assertEqual(alpha_turns[0].status, "done")
+        self.assertIn("alpha 统筹接手回复", alpha_turns[0].reply)
+        self.assertTrue(alpha_turns[0].reply_id)
+
     async def test_coordinator_waits_for_queued_member_and_posts_final_summary(self):
         from server.team_bridge import StubDriver
 

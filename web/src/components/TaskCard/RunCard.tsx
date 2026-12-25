@@ -37,7 +37,7 @@ export function RunCard({ run, channelId, onTrace, onMessage, summary = false, r
       <span className="run-inline-member">
         {run.proactive && <span>主动巡查 · </span>}
         {!run.proactive && run.delivery === "primary" && <span>主 Agent · </span>}
-        {!run.proactive && run.delivery === "context" && <span>近期跟进 · </span>}
+        {!run.proactive && (run.delivery === "context" || run.delivery === "context_fallback") && <span>近期跟进 · </span>}
         {!run.proactive && run.delivery === "summary" && <span>统筹汇总 · </span>}
         {run.parent_turn_id && run.delivery !== "summary" && <span>{run.requester ? `由 @${run.requester} 唤醒 · ` : "子任务 · "}</span>}
         @{run.member}
@@ -45,7 +45,7 @@ export function RunCard({ run, channelId, onTrace, onMessage, summary = false, r
       <span className="run-inline-state">
         {run.proactive && run.status === "skipped"
           ? "暂无待办"
-          : run.delivery === "context" && run.status === "skipped"
+          : (run.delivery === "context" || run.delivery === "context_fallback") && run.status === "skipped"
             ? "已阅静默"
             : labels[run.status] || run.status}
       </span>

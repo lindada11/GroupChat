@@ -56,7 +56,7 @@ export function Composer({ mention, onMentionHandled }: { mention?: { name: stri
       const dispatched = await postMessage("you", value, allowDelegation && hasDispatchTarget);
       setText("");
       setAllowDelegation(false);
-      setReceipt(dispatched.length ? `已派给 ${dispatched.map(name => `@${name}`).join("、")}` : "已发送群消息，没有派发任务");
+      setReceipt(dispatched.length ? `已派给 ${dispatched.map(name => `@${name}`).join("、")}` : agents.length ? "已发送，近期成员跟进中（无人回复时由主 Agent 接手）" : "已发送群消息");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "发送失败，请重试");
     } finally {

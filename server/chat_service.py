@@ -58,25 +58,34 @@ async def post_channel_message(
     agent_names = {member.name for member in roster.agent_members}
     explicit = parse_mentions(text, agent_names)
     primary = roster.primary_agent_name if not explicit else ""
-    recipients = explicit or ([primary] if primary else [])
     quote_list = list(quotes or [])
-    msg = Message(
-        id=message_id or uuid.uuid4().hex[:16],
-        team=channel_id,
-        author=author,
-        author_kind="human",
-        text=text,
-        mentions=recipients,
-        avatar=author_spec.avatar,
-        quotes=quote_list,
-    )
     async with store.conversation_lock(channel_id):
+        prior = await store.load_history(channel_id, RECENT_REPLY_INTERVAL) if agent_names and not explicit else []
+        prior_readers = [
+            item["author"] for item in prior
+            if item["author_kind"] == "external_cli" and item["author"] in agent_names and item["author"] != primary
+        ]
+        deferred_primary = bool(primary and prior_readers)
+        initial_recipients = explicit or ([primary] if primary and not deferred_primary else [])
+        msg = Message(
+            id=message_id or uuid.uuid4().hex[:16],
+            team=channel_id,
+            author=author,
+            author_kind="human",
+            text=text,
+            mentions=initial_recipients,
+            avatar=author_spec.avatar,
+            quotes=quote_list,
+        )
         recent = await store.append_message(msg, recent_limit=RECENT_REPLY_INTERVAL if agent_names else 0)
+        excluded = set(explicit) | ({primary} if primary else set())
         readers = list(dict.fromkeys(
             item["author"] for item in recent
-            if item["author_kind"] == "external_cli" and item["author"] in agent_names and item["author"] not in recipients
+            if item["author_kind"] == "external_cli" and item["author"] in agent_names and item["author"] not in excluded
         ))
-        bridge = await registry.get_or_create_bridge(channel_id) if recipients or readers else None
+        use_deferred_primary = bool(not explicit and primary and readers)
+        recipients = explicit or ([primary] if primary and not use_deferred_primary else [])
+        bridge = await registry.get_or_create_bridge(channel_id) if recipients or readers or primary else None
         if bridge is not None:
             clean_text = strip_mentions(text)
             shared_chain = WakeChain()
@@ -87,7 +96,22 @@ async def post_channel_message(
                     wake_chain=shared_chain.for_root(name),
                     delivery="primary" if name == primary else "direct",
                 )
-            for name in readers:
-                bridge.schedule_turn(name, text, requester=author, quotes=quote_list,
-                                     message_id=msg.id, delivery="context")
+            reader_tasks = [
+                bridge.schedule_turn(
+                    name, text, requester=author, quotes=quote_list,
+                    message_id=msg.id,
+                    delivery="context_fallback" if use_deferred_primary else "context",
+                )
+                for name in readers
+            ]
+            if use_deferred_primary:
+                bridge.schedule_primary_fallback(
+                    primary,
+                    reader_tasks,
+                    clean_text,
+                    requester=author,
+                    quotes=quote_list,
+                    message_id=msg.id,
+                    allow_delegation=allow_delegation,
+                )
     return msg, recipients

@@ -392,6 +392,45 @@ class TeamBridge:
         task.add_done_callback(finished)
         return task
 
+    def schedule_primary_fallback(
+        self,
+        primary_name: str,
+        reader_tasks: list[asyncio.Task],
+        text: str,
+        *,
+        requester: str,
+        quotes: list | None = None,
+        message_id: str = "",
+        allow_delegation: bool = False,
+    ) -> asyncio.Task:
+        """Let recent speakers answer first; only invoke primary if every reader stays silent."""
+
+        async def _wait_and_fallback() -> None:
+            results = await asyncio.gather(*reader_tasks, return_exceptions=True)
+            if self._resetting:
+                return
+            replied = any(
+                isinstance(turn, TurnRecord) and bool(turn.reply_id)
+                for turn in results
+            )
+            if replied:
+                return
+            self.schedule_turn(
+                primary_name,
+                text,
+                requester=requester,
+                quotes=quotes,
+                message_id=message_id,
+                allow_delegation=allow_delegation,
+                wake_chain=WakeChain().for_root(primary_name),
+                delivery="primary",
+            )
+
+        task = asyncio.create_task(_wait_and_fallback(), name=f"primary-fallback-{message_id or primary_name}")
+        self._pending_tasks.add(task)
+        task.add_done_callback(self._pending_tasks.discard)
+        return task
+
     async def dispatch_turn(
         self, member_name: str, text: str, *, requester: str,
         quotes: list | None = None, proactive: bool = False,
@@ -509,7 +548,7 @@ class TeamBridge:
             member.name for member in self.roster.agent_members
             if member.name != turn.member and wake_chain.can_claim(member.name)
         ]
-        can_assign = not proactive and turn.delivery not in {"context", "summary"}
+        can_assign = not proactive and turn.delivery not in {"context", "context_fallback", "summary"}
         auto_wakeup = self.agent_wakeup_enabled and can_assign
         can_delegate = can_assign and bool(names) and (auto_wakeup or turn.allow_delegation)
         coordinating = turn.member == self.roster.coordinator_name
@@ -767,6 +806,10 @@ class TeamBridge:
         if delivery == "primary":
             prompt = ("【主 Agent 回复】用户这条消息未指定 @Agent，由你负责回应。结合问题与群内身份选择直接回答或组织协作；"
                       "需要其他成员时先分工、后汇总，最终必须向用户提供清楚的文字答复。简单交流直接回复。\n\n" + prompt)
+        elif delivery == "context_fallback":
+            prompt = ("【近期对话跟进】用户发了一条未指定 @ 的新消息，你最近在群中回复过。请结合你之前的回复和职责判断："
+                      "如果这是延续你刚才的话题、或属于你的职责且你能直接回答，请正常给出清晰回复（一旦你回复，统筹者将不再重复作答）；"
+                      "如果与你无关或不需要你发言，仅输出 [NO_ACTION] 保持静默，由统筹者/主 Agent 接手回应。\n\n" + prompt)
         elif delivery == "context":
             prompt = ("【近期对话跟进】这是用户的新消息，你最近在群中回复过。根据你之前的回复和职责判断是否值得回应。"
                       "有与自己相关的补充、澄清、纠错或实质性回答时简短回复；若其他成员正在处理且没有新增信息，仅输出 [NO_ACTION] 保持静默。"
@@ -843,7 +886,7 @@ class TeamBridge:
                     reply_chunks.append(ev.get("text", ""))
                     if time.time() - turn.updated_at >= 0.12:
                         turn.draft = _visible_draft("".join(reply_chunks))
-                        if (proactive or turn.delivery == "context") and _is_no_action(turn.draft):
+                        if (proactive or turn.delivery in {"context", "context_fallback"}) and _is_no_action(turn.draft):
                             turn.draft = ""
                         await self._publish_run(turn)
                 elif etype == "delegating":
@@ -883,7 +926,7 @@ class TeamBridge:
             self._set_member_health(member_name, health_state, str(exc))
             err = f"[{member_name}] dispatch error: {exc}"
             turn.detail = str(exc)
-            if turn.delivery != "context":
+            if turn.delivery not in {"context", "context_fallback"}:
                 turn.reply = _format_follow_up_fallback(turn, turn.summary_results) if turn.summary_results else err
                 turn.reply_id = await self._post_agent_message(member_name, turn.reply)
             error_event = {"type": "error", "turn_id": turn.turn_id, "member": member_name, "error": str(exc)}
@@ -925,7 +968,7 @@ class TeamBridge:
             if m:
                 proposal_text = m.group(1).strip()
                 turn.reply = re.sub(r"\s*\[NOTICE\].*?\[/NOTICE\]\s*", "", turn.reply, flags=re.DOTALL).strip()
-        if turn.delivery == "context" and _is_no_action(turn.reply):
+        if turn.delivery in {"context", "context_fallback"} and _is_no_action(turn.reply):
             if turn.status == "done":
                 turn.status, turn.detail = "skipped", "已阅读近期对话，选择静默"
             turn.reply = ""
