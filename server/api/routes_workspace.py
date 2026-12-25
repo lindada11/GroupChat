@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Request
+import asyncio
 import ipaddress
 import os
 import re
@@ -289,14 +290,7 @@ def _detect_local_ipv4s() -> list[tuple[str, str]]:
         finally:
             sock.close()
 
-    # 2. Hostname-resolved IPv4 addresses.
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            add(str(info[4][0]))
-    except OSError:
-        pass
-
-    # 3. Interface enumeration on macOS/Linux to capture Wi-Fi + Tailscale IPs.
+    # 2. Interface enumeration on macOS/Linux (fast, avoids slow mDNS .local lookups).
     if os.name != "nt":
         for cmd in (["ifconfig"], ["ip", "-4", "addr"]):
             try:
@@ -306,6 +300,13 @@ def _detect_local_ipv4s() -> list[tuple[str, str]]:
             for match in re.finditer(r"\binet\s+(\d+\.\d+\.\d+\.\d+)\b", out):
                 add(match.group(1))
             break
+    else:
+        # Windows hostname resolution is local/fast and lists active NICs.
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                add(str(info[4][0]))
+        except OSError:
+            pass
 
     lan: list[tuple[str, str]] = []
     tailscale: list[tuple[str, str]] = []
@@ -342,6 +343,7 @@ async def mobile_access(request: Request):
         or req_host not in {"", "127.0.0.1", "localhost", "::1"}
     )
     labels = {"lan": "局域网 Wi-Fi", "tailscale": "Tailscale 远程", "other": "网络地址"}
+    detected = await asyncio.to_thread(_detect_local_ipv4s)
     endpoints = [
         {
             "kind": kind,
@@ -349,7 +351,7 @@ async def mobile_access(request: Request):
             "ip": ip,
             "url": f"http://{ip}:{port}",
         }
-        for ip, kind in _detect_local_ipv4s()
+        for ip, kind in detected
     ]
     if req_host not in {"", "127.0.0.1", "localhost", "::1"} and not any(e["ip"] == req_host for e in endpoints):
         endpoints.insert(0, {
