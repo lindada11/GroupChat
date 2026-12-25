@@ -2,6 +2,11 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Request
+import ipaddress
+import os
+import re
+import socket
+import subprocess
 from typing import Literal
 from urllib.parse import urlsplit
 from pydantic import BaseModel, Field
@@ -252,3 +257,114 @@ async def cancel_turn(channel_id: str, name: str, request: Request):
         raise HTTPException(404, "unknown running member")
     cancelled = await bridge.cancel_member_turn(name)
     return {"ok": True, "cancelled": cancelled}
+
+
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+
+
+def _detect_local_ipv4s() -> list[tuple[str, str]]:
+    """Return ordered (ip, kind) pairs for local LAN and Tailscale IPv4 endpoints."""
+    found: list[str] = []
+
+    def add(raw: str) -> None:
+        raw = raw.strip()
+        if not raw or raw in found:
+            return
+        try:
+            addr = ipaddress.IPv4Address(raw)
+        except ValueError:
+            return
+        if addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast:
+            return
+        found.append(str(addr))
+
+    # 1. Primary default-route LAN IP (cross-platform, sends no packets).
+    for target in (("10.255.255.255", 1), ("8.8.8.8", 80)):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(target)
+            add(sock.getsockname()[0])
+        except OSError:
+            pass
+        finally:
+            sock.close()
+
+    # 2. Hostname-resolved IPv4 addresses.
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            add(str(info[4][0]))
+    except OSError:
+        pass
+
+    # 3. Interface enumeration on macOS/Linux to capture Wi-Fi + Tailscale IPs.
+    if os.name != "nt":
+        for cmd in (["ifconfig"], ["ip", "-4", "addr"]):
+            try:
+                out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+            except Exception:
+                continue
+            for match in re.finditer(r"\binet\s+(\d+\.\d+\.\d+\.\d+)\b", out):
+                add(match.group(1))
+            break
+
+    lan: list[tuple[str, str]] = []
+    tailscale: list[tuple[str, str]] = []
+    other: list[tuple[str, str]] = []
+    for ip in found:
+        addr = ipaddress.IPv4Address(ip)
+        if addr in _CGNAT_NET:
+            tailscale.append((ip, "tailscale"))
+        elif addr.is_private:
+            lan.append((ip, "lan"))
+        else:
+            other.append((ip, "other"))
+    return lan + tailscale + other
+
+
+@router.get("/mobile-access")
+async def mobile_access(request: Request):
+    """Return LAN / mobile connection URLs and bind status for QR code onboarding."""
+    scope_server = request.scope.get("server") or ("", None)
+    bind_host = (
+        os.environ.get("GROUPCHAT_BIND_HOST")
+        or (scope_server[0] if isinstance(scope_server[0], str) else "")
+        or "127.0.0.1"
+    )
+    port_raw = os.environ.get("GROUPCHAT_BIND_PORT") or request.url.port or scope_server[1] or 8770
+    try:
+        port = int(port_raw)
+    except (TypeError, ValueError):
+        port = 8770
+
+    req_host = (request.url.hostname or "").lower()
+    lan_enabled = (
+        bind_host not in {"127.0.0.1", "localhost", "::1"}
+        or req_host not in {"", "127.0.0.1", "localhost", "::1"}
+    )
+    labels = {"lan": "局域网 Wi-Fi", "tailscale": "Tailscale 远程", "other": "网络地址"}
+    endpoints = [
+        {
+            "kind": kind,
+            "label": labels.get(kind, "网络地址"),
+            "ip": ip,
+            "url": f"http://{ip}:{port}",
+        }
+        for ip, kind in _detect_local_ipv4s()
+    ]
+    if req_host not in {"", "127.0.0.1", "localhost", "::1"} and not any(e["ip"] == req_host for e in endpoints):
+        endpoints.insert(0, {
+            "kind": "current",
+            "label": "当前访问地址",
+            "ip": req_host,
+            "url": f"{request.url.scheme or 'http'}://{req_host}:{port}",
+        })
+    recommended = endpoints[0]["url"] if endpoints else f"http://127.0.0.1:{port}"
+    return {
+        "bind_host": bind_host,
+        "port": port,
+        "lan_enabled": lan_enabled,
+        "recommended_url": recommended,
+        "endpoints": endpoints,
+        "cli_command": f"groupchat --host 0.0.0.0 --port {port}",
+        "hostname": socket.gethostname(),
+    }

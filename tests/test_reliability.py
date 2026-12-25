@@ -1236,6 +1236,14 @@ class HttpTests(TemporaryWorkspace):
                 result = client.post("/api/channels/review/files", files={"file": ("test.txt", b"data", "text/plain")})
                 self.assertEqual(result.status_code, 200)
                 self.assertEqual(client.get("/api/channels/review/files/" + result.json()["id"]).content, b"data")
+                with patch.dict(os.environ, {"GROUPCHAT_BIND_HOST": "0.0.0.0", "GROUPCHAT_BIND_PORT": "8770"}):
+                    mobile = client.get("/api/mobile-access")
+                    self.assertEqual(mobile.status_code, 200)
+                    payload = mobile.json()
+                    self.assertTrue(payload["lan_enabled"])
+                    self.assertEqual(payload["port"], 8770)
+                    self.assertIn("cli_command", payload)
+                    self.assertIsInstance(payload["endpoints"], list)
 
     async def test_context_operations_return_conflict_while_agent_is_running(self):
         from fastapi.testclient import TestClient

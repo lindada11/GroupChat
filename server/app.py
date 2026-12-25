@@ -237,6 +237,8 @@ def main() -> None:
         os.environ["GROUPCHAT_HOME"] = args.home
     if args.config:
         os.environ["GROUPCHAT_CONFIG"] = args.config
+    os.environ["GROUPCHAT_BIND_HOST"] = args.host
+    os.environ["GROUPCHAT_BIND_PORT"] = str(args.port)
     uvicorn.run(
         app,
         host=args.host,

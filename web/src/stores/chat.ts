@@ -182,7 +182,7 @@ interface ChatState {
 }
 
 const base = "/api";
-const cid = () => useChat.getState().activeChannel;
+const cid = (): string | null => useChat.getState().activeChannel;
 
 function mergeMessages(current: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
   const byId = new Map<string, ChatMessage>();
@@ -517,7 +517,7 @@ export const useChat = create<ChatState>((set, get) => {
     if (!id) return [];
 
     // snapshot the quotes being attached (cleared after send)
-    const quotes = useChat.getState().quoteTargets.map((q) => ({
+    const quotes = get().quoteTargets.map((q) => ({
       id: q.id, author: q.author, text: q.text,
     }));
 

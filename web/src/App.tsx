@@ -14,6 +14,7 @@ import { ModelList } from "./components/ModelList/ModelList";
 import { WorkspaceSettings } from "./components/WorkspaceSettings/WorkspaceSettings";
 import { ChannelSettingsModal } from "./components/ChannelSettings/ChannelSettingsModal";
 import { InstallAppButton } from "./components/InstallAppButton";
+import { MobileConnectModal } from "./components/MobileConnectModal/MobileConnectModal";
 import { ChatStream } from "./components/ChatStream";
 import { RunCard, type OpenTrace } from "./components/TaskCard/RunCard";
 import { FeedbackHost, confirmAction, toast } from "./feedback";
@@ -51,6 +52,7 @@ export default function App() {
   const [showCreateAgent, setShowCreateAgent] = useState(false);
   const [showModels, setShowModels] = useState(false);
   const [showChannelSettings, setShowChannelSettings] = useState(false);
+  const [showMobileConnect, setShowMobileConnect] = useState(false);
   const [view, setView] = useState<ViewMode>("chat");
   const [sidebarVisible, setSidebarVisible] = useState(true);
   const [navigationOpen, setNavigationOpen] = useState(false);
@@ -227,6 +229,10 @@ export default function App() {
             <Icon name="settings" size={15} />
             <span>设置</span>
           </button>
+          <button type="button" onClick={() => { setNavigationOpen(false); setShowMobileConnect(true); }}>
+            <Icon name="smartphone" size={15} />
+            <span>连接手机</span>
+          </button>
         </nav>
 
         <div className="codex-section-label">
@@ -333,7 +339,7 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  className="codex-icon-btn"
+                  className="codex-icon-btn is-mobile-hidden"
                   disabled={startingConversation}
                   onClick={() => void handleClearMessages()}
                   title="清空当前消息"
@@ -362,11 +368,20 @@ export default function App() {
                 </button>
               </>
             )}
+            <button
+              type="button"
+              className="codex-icon-btn is-mobile-hidden"
+              onClick={() => setShowMobileConnect(true)}
+              title="连接手机端（扫码访问）"
+              aria-label="连接手机端"
+            >
+              <Icon name="smartphone" size={15} />
+            </button>
             <InstallAppButton compact />
             {hasInspector && (
               <button
                 type="button"
-                className={`codex-icon-btn ${inspectorVisible || inspectorOpen ? "is-active" : ""}`}
+                className={`codex-icon-btn codex-inspector-toggle ${inspectorVisible || inspectorOpen ? "is-active" : ""}`}
                 onClick={toggleRightInspector}
                 title="切换成员与群文件面板"
                 aria-label="切换成员与群文件面板"
@@ -472,6 +487,7 @@ export default function App() {
       {showCreateAgent && <CreateAgentModal onClose={() => setShowCreateAgent(false)} />}
       {showChannelSettings && activeChannel && <ChannelSettingsModal channelId={activeChannel} onClose={() => setShowChannelSettings(false)} />}
       {showModels && <ModelsModal onClose={() => setShowModels(false)} />}
+      {showMobileConnect && <MobileConnectModal onClose={() => setShowMobileConnect(false)} />}
       <FeedbackHost />
     </div>
   );

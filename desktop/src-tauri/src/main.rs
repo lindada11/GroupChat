@@ -19,12 +19,12 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn pick_port() -> u16 {
-    if let Ok(listener) = TcpListener::bind(("127.0.0.1", 8770)) {
+    if let Ok(listener) = TcpListener::bind(("0.0.0.0", 8770)) {
         if let Ok(addr) = listener.local_addr() {
             return addr.port();
         }
     }
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("failed to bind local ephemeral port");
+    let listener = TcpListener::bind(("0.0.0.0", 0)).expect("failed to bind local ephemeral port");
     listener.local_addr().expect("local_addr failed").port()
 }
 
@@ -122,10 +122,11 @@ fn spawn_backend(port: u16, log_path: &Path) -> Result<Child, String> {
         .try_clone()
         .map_err(|e| format!("无法复制日志句柄：{e}"))?;
 
+    let bind_host = env::var("GROUPCHAT_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let mut cmd = Command::new(&sidecar);
     cmd.args([
         "--host",
-        "127.0.0.1",
+        &bind_host,
         "--port",
         &port.to_string(),
         "--watch-stdin",

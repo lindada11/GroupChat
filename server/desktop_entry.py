@@ -36,6 +36,8 @@ def main() -> None:
 
     if args.home:
         os.environ["GROUPCHAT_HOME"] = args.home
+    os.environ["GROUPCHAT_BIND_HOST"] = args.host
+    os.environ["GROUPCHAT_BIND_PORT"] = str(args.port)
     if args.watch_stdin:
         threading.Thread(target=_watch_parent_stdin, daemon=True, name="parent-stdin-watchdog").start()
 
