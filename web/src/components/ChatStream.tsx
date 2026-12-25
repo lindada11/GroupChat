@@ -148,8 +148,14 @@ export function ChatStream({ members, onTrace, jumpTo, revision, searchOpen = fa
     grouped.get(run.message_id)?.push(run);
   }
   const latestScanByMember = new Map(currentRuns.filter(run => run.proactive).map(run => [run.member, run.turn_id]));
+  const lastMessageAt = timeline.length ? timeline[timeline.length - 1].created_at : 0;
+  const visibleMessageRun = (run: TaskRun) =>
+    !(run.status === "skipped" && (run.delivery === "context" || run.delivery === "context_fallback"));
   const looseRuns = currentRuns.filter(run => !timelineIds.has(run.message_id)
-    && (!run.ended_at || latestScanByMember.get(run.member) === run.turn_id));
+    && (
+      !run.ended_at
+      || (latestScanByMember.get(run.member) === run.turn_id && run.started_at > lastMessageAt && !run.reply_id)
+    ));
   const pending = Object.values(runs).filter(run => run.pending_inputs.length > 0);
   const runChange = currentRuns.map(run => `${run.status}/${run.draft.length}/${run.pending_inputs.length}`).join(";");
 
@@ -261,7 +267,7 @@ export function ChatStream({ members, onTrace, jumpTo, revision, searchOpen = fa
                 : <a className="button button-quiet button-small" key={file.id} href={`/api${channelPath}/files/${encodeFilePath(file.id)}`} download={file.name.split("/").pop() || file.name}><Icon name="file" size={13} />{file.name}</a>)}</div>}
             </div>
           </article>
-          {activeChannel && !showSearchResults && grouped.get(message.id)?.map(run =>
+          {activeChannel && !showSearchResults && grouped.get(message.id)?.filter(visibleMessageRun).map(run =>
             <RunCard run={run} key={run.turn_id} channelId={activeChannel} onTrace={onTrace} onMessage={id => void jump(id)} readOnly={Boolean(message.archive_id)} />)}
         </div>;
       })}

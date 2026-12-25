@@ -932,6 +932,45 @@ class CoordinationAndRoutingTests(TemporaryWorkspace):
         self.assertIn("alpha 统筹接手回复", alpha_turns[0].reply)
         self.assertTrue(alpha_turns[0].reply_id)
 
+    async def test_explicit_mention_does_not_wake_coordinator_from_recent_context(self):
+        from server.chat_service import post_channel_message
+        from server.config import HumanSpec
+        from server.team_bridge import StubDriver
+
+        class DirectOnlyDriver(StubDriver):
+            async def dispatch(self, name, text, requester, bridge):
+                yield {"type": "text", "text": f"{name} 直接回复"}
+
+        roster = ChannelRoster("team", "测试群", self.root, [
+            HumanSpec("you", "You").to_member_spec(),
+            AgentSpec("alpha", "adapter", "Alpha").to_member_spec(),
+            AgentSpec("beta", "adapter", "Beta").to_member_spec(),
+        ], coordinator_name="alpha")
+        bridge = TeamBridge(roster, self.store, self.hub, channel_id="team", project_dir=self.root)
+        bridge.driver = DirectOnlyDriver()
+        self.addAsyncCleanup(bridge.shutdown)
+        await bridge.startup()
+
+        class FakeRegistry:
+            def roster(self, cid):
+                return roster if cid == "team" else None
+
+            async def get_or_create_bridge(self, cid):
+                return bridge
+
+        # Coordinator replied immediately before, then user explicitly @mentions beta.
+        await bridge._post_agent_message("alpha", "统筹者刚刚回复过")
+        _, recipients = await post_channel_message(
+            FakeRegistry(), self.store, "team", author="you", text="@beta 介绍一下每个 issue",
+        )
+        self.assertEqual(recipients, ["beta"])
+        while bridge._pending_tasks:
+            await asyncio.wait_for(asyncio.gather(*list(bridge._pending_tasks)), 2)
+        self.assertEqual(len(bridge._turns.get("beta", [])), 1)
+        self.assertEqual(bridge._turns["beta"][0].delivery, "direct")
+        # Coordinator must NOT be woken as a recent context reader when user explicitly @mentions another member.
+        self.assertEqual(len(bridge._turns.get("alpha", [])), 0)
+
     async def test_coordinator_waits_for_queued_member_and_posts_final_summary(self):
         from server.team_bridge import StubDriver
 
