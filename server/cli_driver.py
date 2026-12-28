@@ -854,7 +854,14 @@ class CliDriver:
         if prev_session:
             argv += ["--session", prev_session]
         if effective_model:
-            argv += ["--model", effective_model]
+            if "/" in effective_model:
+                provider, model_id = effective_model.split("/", 1)
+                if provider and model_id and provider != provider.lower():
+                    argv += ["--provider", provider, "--model", model_id]
+                else:
+                    argv += ["--model", effective_model]
+            else:
+                argv += ["--model", effective_model]
         log.info("pi argv: %s", " ".join(shlex.quote(a) for a in argv))
         yield {"type": "status", "text": "pi turn started"}
         async for ev in self._stream_process(argv, text, member, env, self._parse_pi_line):
@@ -1068,6 +1075,8 @@ class CliDriver:
         env.pop("CODEX_SESSION_ID", None)
         if member.env:
             env.update(member.env)
+        if any(env.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")):
+            env.setdefault("NODE_USE_ENV_PROXY", "1")
         return env
 
 

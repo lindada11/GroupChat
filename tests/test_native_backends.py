@@ -117,6 +117,13 @@ class PiLaunchTests(unittest.IsolatedAsyncioTestCase):
         await self.run_turn("01a27819-9d75-717d-8a37-51f85303e874")
         self.assertEqual(self.calls[0][0], ["pi", "-p", "--mode", "json", "--session", "01a27819-9d75-717d-8a37-51f85303e874"])
 
+    async def test_mixed_case_custom_provider_uses_explicit_provider_flag(self):
+        await self.run_turn(None, model="OpenAI/DeepSeek-V4.1-Flash-1214")
+        self.assertEqual(
+            self.calls[0][0],
+            ["pi", "-p", "--mode", "json", "--provider", "OpenAI", "--model", "DeepSeek-V4.1-Flash-1214"],
+        )
+
     async def test_project_model_pool_is_written_to_an_isolated_pi_agent_dir(self):
         member = AgentSpec("coder", "pi", "Coder", model="GLM-5.4").to_member_spec()
         model = SimpleNamespace(id="GLM-5.4", label="GLM 5.4", base_url="https://models.example/v1", api_key="secret")
